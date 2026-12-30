@@ -85,6 +85,9 @@ export class OsvDecoderPipeline {
         this._disposed = false;
         this._skipBeforeUs = 0;
         this._loopSeeking = false;
+        this._needsKey0 = true;
+        this._needsKey1 = true;
+        this._flushed = false;
 
         // Web Audio scheduler
         this.audioCtx = null;
@@ -112,13 +115,13 @@ export class OsvDecoderPipeline {
         return Boolean(this.activeFrame0 && (!this.isDual || this.activeFrame1));
     }
 
-    async init(initialSeekUs = 0) {
+    async init(initialSeekUs = 0, autoPlay = false) {
         const canWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
         if (canWebCodecs) {
             const ok = await this._tryInitWebCodecs();
             if (ok) {
                 this.mode = 'webcodecs';
-                await this.seek(initialSeekUs, false);
+                await this.seek(initialSeekUs, autoPlay);
                 return;
             }
         }
@@ -128,7 +131,8 @@ export class OsvDecoderPipeline {
             if (ok) {
                 this.mode = 'mse';
                 this.hwAccelLabel = 'MSE fMP4 Fallback';
-                if (initialSeekUs > 0) await this.seek(initialSeekUs, false);
+                if (initialSeekUs > 0) await this.seek(initialSeekUs, autoPlay);
+                else if (autoPlay) this.play();
                 return;
             }
         }
@@ -203,6 +207,9 @@ export class OsvDecoderPipeline {
 
     _createDecoders() {
         this._closeDecoders();
+        this._needsKey0 = true;
+        this._needsKey1 = true;
+        this._flushed = false;
 
         const epoch = this._seekEpoch;
         this.dec0 = new VideoDecoder({
@@ -438,6 +445,14 @@ export class OsvDecoderPipeline {
             return t;
         }
         if (!this.playing) return this.currentTimeUs;
+        // Hold media clock cleanly while waiting for network/decoder frames so playback
+        // never skips forward into the future when streaming 246 Mbps 8K60 over slower links
+        const hasNextFrame = this.queue0.length > 0 && (!this.isDual || this.queue1.length > 0);
+        if (!hasNextFrame && this.nextSampleIdx < this.clipInfo.totalVideoSamples) {
+            this._clockMediaOriginUs = this.currentTimeUs;
+            this._clockPerfOrigin = performance.now();
+            return this.currentTimeUs;
+        }
         const elapsedMs = (performance.now() - this._clockPerfOrigin) * this.playbackRate;
         let t = this._clockMediaOriginUs + elapsedMs * 1000;
         if (t >= this.durationUs) {
@@ -524,10 +539,20 @@ export class OsvDecoderPipeline {
         const signal = this._abort?.signal;
 
         try {
+            // If decoder was flushed (e.g. end-of-stream) and we resume at a delta frame,
+            // rewind to the nearest prior sync sample so VideoDecoder always starts on a keyframe
+            if (this._needsKey0 || (this.isDual && this._needsKey1)) {
+                let sIdx = this.engine.findSyncBefore(0, this.nextSampleIdx);
+                if (this.isDual) sIdx = Math.min(sIdx, this.engine.findSyncBefore(1, this.nextSampleIdx));
+                if (sIdx < this.nextSampleIdx) {
+                    this.nextSampleIdx = sIdx;
+                    this._skipBeforeUs = Math.max(this._skipBeforeUs, this.currentTimeUs - 40000);
+                }
+            }
+
             const startIdx = this.nextSampleIdx;
-            // On initial paused pre-warm/seek at syncIdx, fetch small initial slice if requested
             const targetBatch = waitForFirst && minCount > 0
-                ? Math.min(Math.max(minCount, 6), this.gopBatchSize)
+                ? Math.min(Math.max(minCount, 8), this.gopBatchSize)
                 : this.gopBatchSize;
             const batch = Math.min(targetBatch, total - startIdx);
             const plan = this.engine.planGopRange(startIdx, batch);
@@ -536,13 +561,17 @@ export class OsvDecoderPipeline {
             const buf = await this.source.read(plan.offset, plan.length, signal);
             if (this._disposed || epoch !== this._seekEpoch) return;
 
-            // Start prefetching the NEXT GOP chunk in the background while decoding this one!
+            // Pipeline up to 2 upcoming GOP chunks in the background while decoding this batch
             const afterIdx = startIdx + batch;
-            if (this.playing && afterIdx < total && typeof this.source.prefetch === 'function') {
-                const nextBatch = Math.min(this.gopBatchSize, total - afterIdx);
-                const nextPlan = this.engine.planGopRange(afterIdx, nextBatch);
-                if (nextPlan && nextPlan.length > 0 && nextPlan.length <= 48 * 1024 * 1024) {
-                    this.source.prefetch(nextPlan.offset, nextPlan.length);
+            if (typeof this.source.prefetch === 'function') {
+                let prefCursor = afterIdx;
+                for (let look = 0; look < 2 && prefCursor < total; look++) {
+                    const nextBatch = Math.min(this.gopBatchSize, total - prefCursor);
+                    const nextPlan = this.engine.planGopRange(prefCursor, nextBatch);
+                    if (nextPlan && nextPlan.length > 0 && nextPlan.length <= 48 * 1024 * 1024) {
+                        this.source.prefetch(nextPlan.offset, nextPlan.length);
+                    }
+                    prefCursor += nextBatch;
                 }
             }
 
@@ -572,12 +601,15 @@ export class OsvDecoderPipeline {
                     if (isKey && this.clipInfo.video0Codec.startsWith('hvc')) {
                         isKey = this.engine.isHevcIrap(0, b0);
                     }
-                    this.dec0.decode(new EncodedVideoChunk({
-                        type: isKey ? 'key' : 'delta',
-                        timestamp: Math.round(s0.ptsUs),
-                        duration: Math.round(s0.durUs),
-                        data: b0,
-                    }));
+                    if (!this._needsKey0 || isKey) {
+                        this.dec0.decode(new EncodedVideoChunk({
+                            type: isKey ? 'key' : 'delta',
+                            timestamp: Math.round(s0.ptsUs),
+                            duration: Math.round(s0.durUs),
+                            data: b0,
+                        }));
+                        this._needsKey0 = false;
+                    }
                 }
 
                 if (this.isDual && this.dec1 && this.dec1.state === 'configured') {
@@ -588,12 +620,15 @@ export class OsvDecoderPipeline {
                         if (isKey && this.clipInfo.video1Codec.startsWith('hvc')) {
                             isKey = this.engine.isHevcIrap(1, b1);
                         }
-                        this.dec1.decode(new EncodedVideoChunk({
-                            type: isKey ? 'key' : 'delta',
-                            timestamp: Math.round(s1.ptsUs),
-                            duration: Math.round(s1.durUs),
-                            data: b1,
-                        }));
+                        if (!this._needsKey1 || isKey) {
+                            this.dec1.decode(new EncodedVideoChunk({
+                                type: isKey ? 'key' : 'delta',
+                                timestamp: Math.round(s1.ptsUs),
+                                duration: Math.round(s1.durUs),
+                                data: b1,
+                            }));
+                            this._needsKey1 = false;
+                        }
                     }
                 }
             }
@@ -618,13 +653,25 @@ export class OsvDecoderPipeline {
 
             this.nextSampleIdx = afterIdx;
 
-            if (waitForFirst && !this.playing) {
-                await Promise.all([
-                    this.dec0?.flush().catch(() => {}),
-                    this.dec1?.flush().catch(() => {}),
-                ]);
+            // IMPORTANT: Never call VideoDecoder.flush() mid-GOP (WebCodecs resets the decoder
+            // on flush() and requires the next decode() to be a key frame!). Wait briefly for
+            // the hardware decoder to emit the first paired frame instead.
+            if (waitForFirst) {
+                const deadline = performance.now() + 350;
+                while (performance.now() < deadline && !this._disposed && epoch === this._seekEpoch) {
+                    const ready0 = this.queue0.length > 0;
+                    const ready1 = !this.isDual || this.queue1.length > 0;
+                    if (ready0 && ready1) break;
+                    await new Promise((r) => setTimeout(r, 8));
+                }
                 this._advanceDecodedFrames(this.currentTimeUs);
-            } else if (this.nextSampleIdx >= total) {
+            }
+
+            // Only flush when we truly reached the end of the clip's sample table
+            if (this.nextSampleIdx >= total && !this._flushed) {
+                this._flushed = true;
+                this._needsKey0 = true;
+                this._needsKey1 = true;
                 this.dec0?.flush().catch(() => {});
                 this.dec1?.flush().catch(() => {});
             }

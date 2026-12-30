@@ -16,7 +16,7 @@ export class HttpRangeSource {
         this._directUrl = null; // Cached redirected signed CDN URL (e.g. us.aws.cdn.hf.co)
         this.size = Number(cfg.knownSize || 0);
         this.supportsRanges = this.size > 0;
-        this.maxCacheBytes = cfg.maxCacheBytes || 128 * 1024 * 1024;
+        this.maxCacheBytes = cfg.maxCacheBytes || 256 * 1024 * 1024;
         this.cachedBytes = 0;
         /** @type {Map<string, {offset: number, length: number, data: Uint8Array}>} */
         this.cache = new Map();

@@ -825,7 +825,7 @@ export class OsvPlayerElement extends HTMLElement {
         decoder.setVolume(this._userState.volume);
         decoder.setPlaybackRate(this._userState.playbackRate);
 
-        await decoder.init(initialSeekUs);
+        await decoder.init(initialSeekUs, false);
         if (token !== this._loadToken) {
             decoder.dispose();
             engine.destroy();

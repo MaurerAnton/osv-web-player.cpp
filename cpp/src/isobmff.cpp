@@ -204,12 +204,13 @@ bool OsvDemuxer::is_hevc_irap_sample(ByteSpan sample_bytes, uint8_t nal_len_size
             nlen = (nlen << 8) | sample_bytes[pos + i];
         }
         pos += nal_len_size;
-        if (nlen < 2 || pos + nlen > sample_bytes.size()) break;
+        if (nlen < 2) break;
         uint8_t nal_type = static_cast<uint8_t>((sample_bytes[pos] >> 1) & 0x3Fu);
         // HEVC IRAP pictures: BLA_W_LP(16) .. CRA_NUT(21) (IDR_W_RADL=19, IDR_N_LP=20, CRA=21)
         if (nal_type >= 16 && nal_type <= 21) return true;
-        // Skip parameter sets / SEI / AUD that precede the first slice NAL
+        // Stop at the first non-IRAP VCL slice NAL (0..15, 22..31)
         if (nal_type < 32) return false;
+        if (pos + nlen > sample_bytes.size()) break;
         pos += nlen;
     }
     return false;
