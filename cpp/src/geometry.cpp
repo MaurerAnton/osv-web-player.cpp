@@ -48,7 +48,22 @@ ScaledLensModel scale_lens_to_stream(const DewarpParams& cal,
     out.p[1]     = static_cast<double>(cal.p[1]);
     out.stream_w = lens_w;
     out.stream_h = lens_h;
-    out.r_lens   = cal.resolved_extrinsic_q().to_mat3();
+    Mat3 r_ext   = cal.resolved_extrinsic_q().to_mat3();
+    // DJI Osmo 360 II (dvtm_OQ102.proto) writes cam_extri_q in the master-lens
+    // camera frame (master = identity, slave = 180 deg about Y, so |r_ext[2,2]| ~= 1),
+    // whereas Osmo 360 v1 (dvtm_oq101.proto) writes cam_extri_q in the body frame
+    // (+X right, +Y forward, +Z up, so |r_ext[2,1]| ~= 1). Map master-camera-frame
+    // extrinsics into our right-handed rig body frame aligned with the IMU attitude.
+    if (math::abs(r_ext.m[8]) > 0.7) {
+        Mat3 m_body_to_cam{{
+            -1.0,  0.0,  0.0,
+             0.0,  0.0, -1.0,
+             0.0, -1.0,  0.0,
+        }};
+        out.r_lens = r_ext * m_body_to_cam;
+    } else {
+        out.r_lens = r_ext;
+    }
     return out;
 }
 

@@ -2,9 +2,30 @@
 // Copyright (C) 2026 Anton Maurer
 //
 // Dual-stream 10-bit HEVC WebCodecs decoder pipeline + AAC audio clock sync
-// + automatic MSE fMP4 fallback driven by the C++ WASM demuxer.
+// + background GOP prefetch + automatic MSE fMP4 fallback driven by C++ WASM.
 
 import { OsvLayout } from './wasm-bridge.js';
+
+function buildCodecCandidates(codec) {
+    if (!codec) return [];
+    const list = [codec];
+    if (codec.startsWith('hvc1.') || codec.startsWith('hev1.')) {
+        if (codec.endsWith('.0')) {
+            list.push(codec.slice(0, -2));
+            list.push(codec.slice(0, -2) + '.B0');
+            list.push(codec.slice(0, -2) + '.90');
+        } else {
+            list.push(codec + '.0');
+            list.push(codec + '.B0');
+        }
+        // Some WebCodecs backends accept Main Tier syntax when High Tier level is flagged
+        if (codec.includes('.H')) {
+            list.push(codec.replace('.H', '.L'));
+            list.push(codec.replace('.H', '.L').replace(/\.0$/, '.B0'));
+        }
+    }
+    return [...new Set(list)];
+}
 
 export class OsvDecoderPipeline {
     /**
@@ -34,6 +55,7 @@ export class OsvDecoderPipeline {
         this.durationUs = Math.max(clipInfo.durationUs, 1);
         this._clockPerfOrigin = 0;
         this._clockMediaOriginUs = 0;
+        this._endedFired = false;
 
         // WebCodecs decoders & paired frame queues
         this.dec0 = null;
@@ -49,10 +71,13 @@ export class OsvDecoderPipeline {
         this.activeFrame1 = null;
         this.activePtsUs = -1;
 
-        // Streaming feeder state
+        // Streaming feeder state: use 0.5s GOP chunks (~15 MiB) for 8K60 responsiveness
         this.nextSampleIdx = 0;
         this.nextAudioIdx = 0;
-        this.gopBatchSize = Math.max(15, Math.min(60, Math.round(clipInfo.nominalFps || 30)));
+        const fps = clipInfo.nominalFps || 30;
+        this.gopBatchSize = clipInfo.videoWidth >= 3000
+            ? Math.max(15, Math.min(30, Math.round(fps * 0.5)))
+            : Math.max(15, Math.min(60, Math.round(fps)));
         this.maxQueueDepth = clipInfo.videoWidth >= 3000 ? 6 : 12;
         this._feeding = false;
         this._seekEpoch = 0;
@@ -64,7 +89,7 @@ export class OsvDecoderPipeline {
         // Web Audio scheduler
         this.audioCtx = null;
         this.gainNode = null;
-        this.muted = true; // Autoplay-safe default; user can unmute anytime
+        this.muted = true;
         this.volume = 0.85;
         this._nextAudioPlayTime = 0;
         this._activeAudioNodes = new Set();
@@ -80,61 +105,90 @@ export class OsvDecoderPipeline {
         this.droppedFrames = 0;
     }
 
-    async init() {
+    isFirstFrameReady() {
+        if (this.mode === 'mse') {
+            return Boolean(this.mseVideo0 && this.mseVideo0.readyState >= 2);
+        }
+        return Boolean(this.activeFrame0 && (!this.isDual || this.activeFrame1));
+    }
+
+    async init(initialSeekUs = 0) {
         const canWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
         if (canWebCodecs) {
             const ok = await this._tryInitWebCodecs();
             if (ok) {
                 this.mode = 'webcodecs';
-                await this.seek(0);
+                await this.seek(initialSeekUs, false);
                 return;
             }
         }
 
-        // Fallback to C++ fMP4 remux + MSE <video> if browser lacks WebCodecs HEVC Main 10
         if (typeof MediaSource !== 'undefined') {
             const ok = await this._tryInitMseFallback();
             if (ok) {
                 this.mode = 'mse';
                 this.hwAccelLabel = 'MSE fMP4 Fallback';
+                if (initialSeekUs > 0) await this.seek(initialSeekUs, false);
                 return;
             }
         }
 
         throw new Error(
-            `Browser cannot decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} via WebCodecs or MSE. ` +
-            'Use a browser with hardware HEVC Main 10 support (Chrome/Edge/Safari) or attach an .LRF proxy.'
+            `Browser cannot decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} (${this.clipInfo.videoWidth}x${this.clipInfo.videoHeight} ${this.clipInfo.bitDepth}-bit) via WebCodecs or MSE. ` +
+            'Use Chrome/Edge/Safari with hardware HEVC Main 10 support.'
         );
     }
 
     async _tryInitWebCodecs() {
         const desc0 = this.engine.getCodecConfig(0);
         const desc1 = this.isDual ? this.engine.getCodecConfig(1) : null;
-        const baseCfg0 = {
-            codec: this.clipInfo.video0Codec,
-            codedWidth: this.clipInfo.videoWidth,
-            codedHeight: this.clipInfo.videoHeight,
-            optimizeForLatency: false,
-        };
-        if (desc0 && desc0.byteLength > 0) baseCfg0.description = desc0;
+        const candidates = buildCodecCandidates(this.clipInfo.video0Codec);
 
+        let matchedCodec = null;
         let chosenAccel = 'prefer-hardware';
-        let support = await VideoDecoder.isConfigSupported({ ...baseCfg0, hardwareAcceleration: 'prefer-hardware' });
-        if (!support.supported) {
-            support = await VideoDecoder.isConfigSupported({ ...baseCfg0, hardwareAcceleration: 'no-preference' });
-            chosenAccel = 'no-preference';
+
+        for (const accel of ['prefer-hardware', 'no-preference']) {
+            for (const cand of candidates) {
+                const cfg = {
+                    codec: cand,
+                    codedWidth: this.clipInfo.videoWidth,
+                    codedHeight: this.clipInfo.videoHeight,
+                    hardwareAcceleration: accel,
+                    optimizeForLatency: false,
+                };
+                if (desc0 && desc0.byteLength > 0) cfg.description = desc0;
+                try {
+                    const sup = await VideoDecoder.isConfigSupported(cfg);
+                    if (sup.supported) {
+                        matchedCodec = cand;
+                        chosenAccel = accel;
+                        break;
+                    }
+                } catch {
+                    // Try next candidate
+                }
+            }
+            if (matchedCodec) break;
         }
-        if (!support.supported) {
-            return false;
-        }
+
+        if (!matchedCodec) return false;
+
         this.hwAccelLabel = chosenAccel === 'prefer-hardware'
             ? `WebCodecs HW (${this.clipInfo.bitDepth}-bit)`
             : `WebCodecs (${this.clipInfo.bitDepth}-bit)`;
 
-        this._cfg0 = { ...baseCfg0, hardwareAcceleration: chosenAccel };
+        this._cfg0 = {
+            codec: matchedCodec,
+            codedWidth: this.clipInfo.videoWidth,
+            codedHeight: this.clipInfo.videoHeight,
+            hardwareAcceleration: chosenAccel,
+            optimizeForLatency: false,
+        };
+        if (desc0 && desc0.byteLength > 0) this._cfg0.description = desc0;
+
         if (this.isDual) {
             this._cfg1 = {
-                codec: this.clipInfo.video1Codec || this.clipInfo.video0Codec,
+                codec: matchedCodec,
                 codedWidth: this.clipInfo.videoWidth,
                 codedHeight: this.clipInfo.videoHeight,
                 hardwareAcceleration: chosenAccel,
@@ -163,7 +217,7 @@ export class OsvDecoderPipeline {
                 }
                 this.decodedFrames++;
                 this.queue0.push(frame);
-                this._trimQueue(this.queue0, this.maxQueueDepth + 8);
+                this._trimQueue(this.queue0, this.maxQueueDepth + 12);
             },
             error: (err) => {
                 if (!this._disposed) this.cb.onError?.(err);
@@ -183,7 +237,7 @@ export class OsvDecoderPipeline {
                         return;
                     }
                     this.queue1.push(frame);
-                    this._trimQueue(this.queue1, this.maxQueueDepth + 8);
+                    this._trimQueue(this.queue1, this.maxQueueDepth + 12);
                 },
                 error: (err) => {
                     if (!this._disposed) this.cb.onError?.(err);
@@ -208,9 +262,7 @@ export class OsvDecoderPipeline {
                     }
                     this._scheduleAudioData(audioData);
                 },
-                error: () => {
-                    // Non-fatal: keep video playing silently if audio decode fails
-                },
+                error: () => {},
             });
             try {
                 this.audioDec.configure(aCfg);
@@ -311,7 +363,7 @@ export class OsvDecoderPipeline {
             this._activeAudioNodes.add(src);
             src.onended = () => this._activeAudioNodes.delete(src);
         } catch {
-            // Ignore malformed audio format edge cases
+            // Non-fatal audio scheduling guard
         } finally {
             audioData.close();
         }
@@ -348,6 +400,7 @@ export class OsvDecoderPipeline {
     play() {
         if (this.playing) return;
         this.playing = true;
+        this._endedFired = false;
         this._clockMediaOriginUs = this.currentTimeUs;
         this._clockPerfOrigin = performance.now();
         if (this.mode === 'mse') {
@@ -377,12 +430,24 @@ export class OsvDecoderPipeline {
 
     getCurrentTimeUs() {
         if (this.mode === 'mse' && this.mseVideo0) {
-            return Math.min(this.durationUs, this.mseVideo0.currentTime * 1e6);
+            const t = Math.min(this.durationUs, this.mseVideo0.currentTime * 1e6);
+            if (!this.loop && this.mseVideo0.ended && !this._endedFired) {
+                this._endedFired = true;
+                this.cb.onEnded?.();
+            }
+            return t;
         }
         if (!this.playing) return this.currentTimeUs;
         const elapsedMs = (performance.now() - this._clockPerfOrigin) * this.playbackRate;
         let t = this._clockMediaOriginUs + elapsedMs * 1000;
         if (t >= this.durationUs) {
+            if (this.cb.onEnded) {
+                if (!this._endedFired) {
+                    this._endedFired = true;
+                    this.cb.onEnded();
+                }
+                return this.durationUs;
+            }
             if (this.loop) {
                 if (!this._loopSeeking) {
                     this._loopSeeking = true;
@@ -404,6 +469,7 @@ export class OsvDecoderPipeline {
         this.currentTimeUs = clampedUs;
         this._clockMediaOriginUs = clampedUs;
         this._clockPerfOrigin = performance.now();
+        this._endedFired = false;
 
         if (this.mode === 'mse') {
             const sec = clampedUs * 1e-6;
@@ -413,7 +479,6 @@ export class OsvDecoderPipeline {
             return;
         }
 
-        // Cancel in-flight fetches and reset decoders to nearest prior IRAP sync sample
         this._seekEpoch++;
         if (this._abort) this._abort.abort();
         this._abort = new AbortController();
@@ -434,7 +499,9 @@ export class OsvDecoderPipeline {
         this._createDecoders();
         this.playing = keepPlaying;
 
-        await this._pumpDecoder(true);
+        // Decode at least through targetIdx so paused seek lands on the exact target frame
+        const minBatch = Math.max(1, (targetIdx - syncIdx) + 2);
+        await this._pumpDecoder(true, minBatch);
     }
 
     async stepFrame(deltaFrames) {
@@ -444,12 +511,11 @@ export class OsvDecoderPipeline {
         await this.seek(nextUs, false);
     }
 
-    async _pumpDecoder(waitForFirst = false) {
+    async _pumpDecoder(waitForFirst = false, minCount = 0) {
         if (this._disposed || this.mode !== 'webcodecs' || this._feeding) return;
         const total = this.clipInfo.totalVideoSamples;
         if (this.nextSampleIdx >= total) return;
 
-        // Back-pressure so we never overflow GPU frame buffers on 8K60 streams
         const pending = this.queue0.length + (this.dec0 ? this.dec0.decodeQueueSize : 0);
         if (!waitForFirst && pending >= this.maxQueueDepth) return;
 
@@ -459,12 +525,26 @@ export class OsvDecoderPipeline {
 
         try {
             const startIdx = this.nextSampleIdx;
-            const batch = Math.min(this.gopBatchSize, total - startIdx);
+            // On initial paused pre-warm/seek at syncIdx, fetch small initial slice if requested
+            const targetBatch = waitForFirst && minCount > 0
+                ? Math.min(Math.max(minCount, 6), this.gopBatchSize)
+                : this.gopBatchSize;
+            const batch = Math.min(targetBatch, total - startIdx);
             const plan = this.engine.planGopRange(startIdx, batch);
             if (!plan || plan.length <= 0) return;
 
             const buf = await this.source.read(plan.offset, plan.length, signal);
             if (this._disposed || epoch !== this._seekEpoch) return;
+
+            // Start prefetching the NEXT GOP chunk in the background while decoding this one!
+            const afterIdx = startIdx + batch;
+            if (this.playing && afterIdx < total && typeof this.source.prefetch === 'function') {
+                const nextBatch = Math.min(this.gopBatchSize, total - afterIdx);
+                const nextPlan = this.engine.planGopRange(afterIdx, nextBatch);
+                if (nextPlan && nextPlan.length > 0 && nextPlan.length <= 48 * 1024 * 1024) {
+                    this.source.prefetch(nextPlan.offset, nextPlan.length);
+                }
+            }
 
             const sliceFor = (sample) => {
                 if (!sample || sample.size === 0) return null;
@@ -479,14 +559,12 @@ export class OsvDecoderPipeline {
                 if (this._disposed || epoch !== this._seekEpoch) return;
                 const idx = startIdx + i;
 
-                // 1. Ingest DJI 'djmd' telemetry & 1 kHz IMU attitude into C++ stabilizer
                 if (this.hasDjmd && idx < this.clipInfo.totalDjmdSamples) {
                     const ds = this.engine.getSample(3, idx);
                     const db = sliceFor(ds);
                     if (db) this.engine.ingestDjmd(idx, db);
                 }
 
-                // 2. Feed Lens 0 (slave) HEVC/AVC chunk
                 const s0 = this.engine.getSample(0, idx);
                 const b0 = sliceFor(s0);
                 if (s0 && b0 && this.dec0 && this.dec0.state === 'configured') {
@@ -502,7 +580,6 @@ export class OsvDecoderPipeline {
                     }));
                 }
 
-                // 3. Feed Lens 1 (master) HEVC/AVC chunk
                 if (this.isDual && this.dec1 && this.dec1.state === 'configured') {
                     const s1 = this.engine.getSample(1, idx);
                     const b1 = sliceFor(s1);
@@ -521,7 +598,6 @@ export class OsvDecoderPipeline {
                 }
             }
 
-            // 4. Feed aligned AAC audio packets
             if (this.hasAudio && this.audioDec && this.audioDec.state === 'configured' && plan.audioCount > 0) {
                 for (let a = 0; a < plan.audioCount; a++) {
                     const aIdx = plan.audioStart + a;
@@ -540,9 +616,8 @@ export class OsvDecoderPipeline {
                 }
             }
 
-            this.nextSampleIdx = startIdx + batch;
+            this.nextSampleIdx = afterIdx;
 
-            // Flush at end-of-stream or when seeking while paused so target frame displays immediately
             if (waitForFirst && !this.playing) {
                 await Promise.all([
                     this.dec0?.flush().catch(() => {}),
@@ -562,10 +637,6 @@ export class OsvDecoderPipeline {
         }
     }
 
-    /**
-     * Present the synchronized lens frame pair matching current playback clock.
-     * @returns {{ frame0: VideoFrame|HTMLVideoElement|null, frame1: VideoFrame|HTMLVideoElement|null, timeUs: number, changed: boolean }}
-     */
     acquireFramePair() {
         const timeUs = this.getCurrentTimeUs();
 
@@ -582,7 +653,6 @@ export class OsvDecoderPipeline {
 
         const changed = this._advanceDecodedFrames(timeUs);
 
-        // Keep pipeline topped up asynchronously
         const buffered = this.queue0.length + (this.dec0 ? this.dec0.decodeQueueSize : 0);
         if (buffered < Math.max(4, Math.floor(this.maxQueueDepth * 0.6)) && !this._feeding) {
             this._pumpDecoder(false);
@@ -607,12 +677,10 @@ export class OsvDecoderPipeline {
             }
             if (this.isDual) {
                 if (this.queue1.length === 0) break;
-                // Align queue1 to match cand0 timestamp (within 10 ms)
                 while (this.queue1.length > 1 && this.queue1[0].timestamp + 10000 < cand0.timestamp) {
                     this.queue1.shift().close();
                 }
                 if (this.queue1[0].timestamp > cand0.timestamp + 10000) {
-                    // cand0 is stale relative to queue1; discard cand0
                     this.queue0.shift().close();
                     continue;
                 }
@@ -636,14 +704,15 @@ export class OsvDecoderPipeline {
     }
 
     async _tryInitMseFallback() {
-        const mime0 = `video/mp4; codecs="${this.clipInfo.video0Codec}"`;
-        if (!MediaSource.isTypeSupported(mime0)) return false;
+        const candidates = buildCodecCandidates(this.clipInfo.video0Codec);
+        const supportedCodec = candidates.find((c) => MediaSource.isTypeSupported(`video/mp4; codecs="${c}"`));
+        if (!supportedCodec) return false;
 
-        const createMseVideo = async (trackSlot, codecStr) => {
+        const createMseVideo = async (trackSlot) => {
             const video = document.createElement('video');
             video.muted = true;
             video.playsInline = true;
-            video.loop = this.loop;
+            video.loop = this.loop && !this.cb.onEnded;
             video.preload = 'auto';
 
             const ms = new MediaSource();
@@ -656,7 +725,7 @@ export class OsvDecoderPipeline {
                 ms.addEventListener('error', reject, { once: true });
             });
 
-            const sb = ms.addSourceBuffer(`video/mp4; codecs="${codecStr}"`);
+            const sb = ms.addSourceBuffer(`video/mp4; codecs="${supportedCodec}"`);
             const append = (bytes) => new Promise((res, rej) => {
                 sb.addEventListener('updateend', res, { once: true });
                 sb.addEventListener('error', rej, { once: true });
@@ -667,12 +736,13 @@ export class OsvDecoderPipeline {
             if (!initBytes) throw new Error('fMP4 init generation failed');
             await append(initBytes);
 
-            // Stream all GOPs (capped reasonably for MSE fallback)
+            // Append first 2 GOPs immediately for fast MSE startup (avoid loading 50GB)
             const total = this.engine.sampleCount(trackSlot);
+            const limit = Math.min(total, Math.max(60, this.gopBatchSize * 2));
             const step = Math.max(30, this.gopBatchSize);
             let seq = 1;
-            for (let start = 0; start < total; start += step) {
-                const cnt = Math.min(step, total - start);
+            for (let start = 0; start < limit; start += step) {
+                const cnt = Math.min(step, limit - start);
                 const sFirst = this.engine.getSample(trackSlot, start);
                 const sLast = this.engine.getSample(trackSlot, start + cnt - 1);
                 const spanLen = (sLast.offset + sLast.size) - sFirst.offset;
@@ -680,14 +750,13 @@ export class OsvDecoderPipeline {
                 const seg = this.engine.buildFmp4Media(trackSlot, seq++, start, cnt, sFirst.offset, raw);
                 if (seg) await append(seg);
             }
-            ms.endOfStream();
             return video;
         };
 
         try {
-            this.mseVideo0 = await createMseVideo(0, this.clipInfo.video0Codec);
+            this.mseVideo0 = await createMseVideo(0);
             if (this.isDual) {
-                this.mseVideo1 = await createMseVideo(1, this.clipInfo.video1Codec || this.clipInfo.video0Codec);
+                this.mseVideo1 = await createMseVideo(1);
             }
             return true;
         } catch {

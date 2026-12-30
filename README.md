@@ -2,7 +2,9 @@
 
 A high-performance, **C++23 / WebAssembly + WebGPU** web video player for streaming and interactively playing raw **DJI Osmo 360** & **DJI Osmo 360 II** 360° **8K 60fps 10-bit** `.OSV` files directly on your website — with zero server-side transcoding.
 
-Drop your raw `.OSV` files onto any static web host (Nginx, Caddy, Cloudflare R2, S3, Apache), add `<osv-player src="/videos/my_clip.osv"></osv-player>`, and visitors can scrub, look around 360°, toggle Horizon Lock, switch projections, and view 10-bit D-Log M / HDR footage right in the browser.
+Drop your raw `.OSV` files onto any static web host (Nginx, Caddy, Cloudflare R2, S3, Apache) — or point directly at a public HuggingFace dataset (`hf-dataset="drivesim/city_8k60_360"`) — and visitors can scrub one continuous multi-hour 8K60 10-bit stream straight from CDN over CORS HTTP 206 with zero server traffic.
+
+- **Live Deployment:** [https://drivesim.org/osv](https://drivesim.org/osv) (seamless chronological 8K60 10-bit DJI Osmo 360 II stream from `drivesim/city_8k60_360`)
 
 > **License:** [GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)](./LICENSE)
 
@@ -62,6 +64,8 @@ See [docs/EMBEDDING.md](./docs/EMBEDDING.md) for Nginx, Caddy, Apache, Cloudflar
 |---|---|---|---|
 | `src` | URL | — | Primary `.OSV` (or `.LRF` / 360 `.MP4`) video URL |
 | `lrf` | URL | — | Optional companion `.LRF` low-bitrate proxy URL (adds quality toggle) |
+| `hf-dataset` | `owner/dataset` | — | Stream and seamlessly concatenate all `.OSV` clips in a HuggingFace dataset in chronological order via direct browser CORS HTTP 206 (zero VPS media traffic!) |
+| `hf-branch` | string | `main` | Branch/revision for `hf-dataset` |
 | `stab` | `horizon` \| `full` \| `smooth` \| `off` | `horizon` | Initial IMU stabilization mode |
 | `preset` | `rectilinear` \| `wide` \| `ultrawide` \| `crystal` \| `planet` \| `equirect` \| `raw` | `wide` | Initial 360° viewing projection |
 | `hdr` | `auto` \| `hdr` \| `sdr` \| `passthrough` | `auto` | Output color pipeline (`auto` activates WebGPU `rgba16float` HDR on HDR displays) |

@@ -42,6 +42,22 @@ constexpr SchemaMap kSchemaOsmo360 = {
     10, // camera_acc
 };
 
+constexpr SchemaMap kSchemaOsmo360II = {
+    CameraSchema::Osmo360II,
+    6,  // digital_focal_length (verified on real dvtm_OQ102.proto)
+    7,  // eis_status
+    8,  // imu_sampling_rate
+    9,  // sensor_fps
+    12, // sensor_res
+    0,  // color_mode nested inside stream_camera_meta.4
+    2,  // camera_stream_meta
+    3,  // video_stream_meta
+    5,  // pano_dewarp_params
+    6,  // extri_lens_mode
+    22, // camera_attitude
+    23, // camera_acc
+};
+
 constexpr SchemaMap kSchemaAvata360 = {
     CameraSchema::Avata360,
     6,  // digital_focal_length
@@ -59,6 +75,7 @@ constexpr SchemaMap kSchemaAvata360 = {
 };
 
 const SchemaMap& map_for(CameraSchema s) noexcept {
+    if (s == CameraSchema::Osmo360II) return kSchemaOsmo360II;
     if (s == CameraSchema::Avata360) return kSchemaAvata360;
     return kSchemaOsmo360;
 }

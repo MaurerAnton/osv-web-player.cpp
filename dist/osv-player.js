@@ -3,6 +3,9 @@
 //
 // Drop-in <osv-player> HTML Web Component for streaming and interactively playing
 // raw DJI Osmo 360 / Osmo 360 II 8K 60fps 10-bit .OSV files on any static website.
+// Supports single .OSV/.LRF files AND seamless chronological concatenation of an
+// entire HuggingFace dataset (hf-dataset="drivesim/city_8k60_360") via direct
+// browser CORS HTTP 206 Byte-Range streaming.
 
 import {
     OsvColorOutput,
@@ -15,6 +18,7 @@ import {
 import { FileByteSource, HttpRangeSource } from './range-source.js';
 import { OsvDecoderPipeline } from './decoder-pipeline.js';
 import { OsvGpuRenderer } from './gpu-renderer.js';
+import { ConcatenatedTimeline, fetchHfDatasetClips } from './hf-playlist.js';
 
 const PRESET_NAME_MAP = {
     rectilinear: OsvPreset.RECTILINEAR,
@@ -33,11 +37,15 @@ const STAB_NAME_MAP = {
     smooth: OsvStabMode.SMOOTH_FOLLOW,
 };
 
-function formatTime(sec) {
+function formatTime(sec, forceHours = false) {
     if (!Number.isFinite(sec) || sec < 0) sec = 0;
-    const m = Math.floor(sec / 60);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
     const s = Math.floor(sec % 60);
     const tenths = Math.floor((sec - Math.floor(sec)) * 10);
+    if (h > 0 || forceHours) {
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
 }
 
@@ -62,7 +70,7 @@ function colorModeLabel(code) {
 
 export class OsvPlayerElement extends HTMLElement {
     static get observedAttributes() {
-        return ['src', 'lrf', 'stab', 'preset', 'hdr'];
+        return ['src', 'lrf', 'hf-dataset', 'hf-branch', 'stab', 'preset', 'hdr'];
     }
 
     constructor() {
@@ -72,12 +80,43 @@ export class OsvPlayerElement extends HTMLElement {
         this.decoder = null;
         this.renderer = null;
         this.clipInfo = null;
+
+        // Multi-clip seamless playlist state
+        /** @type {ConcatenatedTimeline | null} */
+        this.timeline = null;
+        this._datasetId = null;
+        this._currentClipIdx = 0;
+        this._sourceCache = new Map();
+        this._prewarmSlot = null;
+        this._prewarmPromise = null;
+        this._switchingClip = false;
+
+        // Persistent user viewing/color/optics settings carried seamlessly across clips
+        this._userState = {
+            stabKey: 'horizon',
+            presetKey: 'wide',
+            colorIn: -1,
+            colorOut: 0,
+            ev: 0,
+            sat: 1,
+            calSlot: 0,
+            lensGuard: -1,
+            feather: 4,
+            bias: 0,
+            dbgSeam: false,
+            dbgGrid: false,
+            playbackRate: 1.0,
+            muted: true,
+            volume: 0.85,
+            loop: true,
+        };
+
         this._rafId = 0;
         this._lastRafMs = 0;
         this._fpsAcc = 0;
         this._fpsFrames = 0;
         this._measuredFps = 0;
-        this._activeSourceMode = 'osv'; // 'osv' | 'lrf' | 'local'
+        this._activeSourceMode = 'osv'; // 'osv' | 'lrf' | 'local' | 'hf'
         this._dragging = false;
         this._lastPtrX = 0;
         this._lastPtrY = 0;
@@ -88,6 +127,7 @@ export class OsvPlayerElement extends HTMLElement {
         this._drawerOpen = false;
         this._uiBuilt = false;
         this._loadToken = 0;
+        this._isScrubbing = false;
     }
 
     connectedCallback() {
@@ -96,14 +136,23 @@ export class OsvPlayerElement extends HTMLElement {
             this._bindEvents();
             this._uiBuilt = true;
         }
+        this._userState.stabKey = this.getAttribute('stab') || 'horizon';
+        this._userState.presetKey = this.getAttribute('preset') || 'wide';
+        this._userState.loop = this.getAttribute('loop') !== 'false';
+        this._userState.muted = this.getAttribute('muted') !== 'false';
+
+        const hfDataset = this.getAttribute('hf-dataset');
         const src = this.getAttribute('src');
-        if (src) {
+        if (hfDataset) {
+            const branch = this.getAttribute('hf-branch') || 'main';
+            this.loadHfDataset(hfDataset, branch).catch((e) => this._showError(e));
+        } else if (src) {
             this.loadUrl(src).catch((e) => this._showError(e));
         }
     }
 
     disconnectedCallback() {
-        this._teardownPlayback();
+        this._teardownAll();
         if (this.renderer) {
             this.renderer.dispose();
             this.renderer = null;
@@ -112,7 +161,10 @@ export class OsvPlayerElement extends HTMLElement {
 
     attributeChangedCallback(name, oldVal, newVal) {
         if (!this._uiBuilt || oldVal === newVal) return;
-        if (name === 'src' && newVal) {
+        if (name === 'hf-dataset' && newVal) {
+            const branch = this.getAttribute('hf-branch') || 'main';
+            this.loadHfDataset(newVal, branch).catch((e) => this._showError(e));
+        } else if (name === 'src' && newVal && !this.getAttribute('hf-dataset')) {
             this.loadUrl(newVal).catch((e) => this._showError(e));
         } else if (name === 'stab' && this.engine) {
             this.setStabMode(newVal || 'horizon');
@@ -169,11 +221,12 @@ export class OsvPlayerElement extends HTMLElement {
                     <div class="osv-brand-group">
                         <span class="osv-badge osv-badge-primary" data-el="camera-badge">OSV 360</span>
                         <span class="osv-badge" data-el="spec-badge">Waiting for clip</span>
+                        <span class="osv-badge osv-badge-stream" data-el="stream-badge" hidden></span>
                         <span class="osv-badge osv-badge-gpu" data-el="gpu-badge">GPU</span>
                     </div>
                     <div class="osv-top-actions">
-                        <span class="osv-telemetry-pill" data-el="telemetry-pill">YAW 0° · PITCH 0° · FOV 112°</span>
-                        <button type="button" class="osv-btn" data-action="toggle-quality" hidden>8K OSV</button>
+                        <span class="osv-telemetry-pill" data-el="telemetry-pill">YAW 0° · PITCH 0° · FOV 118°</span>
+                        <button type="button" class="osv-btn" data-action="toggle-quality" hidden>Native OSV</button>
                         <button type="button" class="osv-btn" data-action="open-file" title="Open local .OSV or .LRF file">Open .OSV</button>
                         <button type="button" class="osv-btn" data-action="toggle-drawer" title="Optics, Color & Calibration">Optics &amp; Color</button>
                     </div>
@@ -214,7 +267,7 @@ export class OsvPlayerElement extends HTMLElement {
                                     <option value="0">Rec.709 Filmic (DJI Look)</option>
                                     <option value="1">Rec.709 Standard</option>
                                     <option value="2">HDR Extended (16F)</option>
-                                    <option value="3">D-Log M Raw Passthrough</option>
+                                    <option value="3">Raw Passthrough</option>
                                 </select>
                             </label>
                             <label class="osv-field">
@@ -272,7 +325,10 @@ export class OsvPlayerElement extends HTMLElement {
                 <div class="osv-controls">
                     <div class="osv-scrubber-row">
                         <span class="osv-time" data-el="time-cur">00:00.0</span>
-                        <input type="range" class="osv-scrubber" min="0" max="1000" step="1" value="0" data-ctrl="seek" aria-label="Seek timeline">
+                        <div class="osv-scrubber-wrap">
+                            <div class="osv-scrubber-ticks" data-el="scrubber-ticks"></div>
+                            <input type="range" class="osv-scrubber" min="0" max="10000" step="1" value="0" data-ctrl="seek" aria-label="Seek continuous timeline">
+                        </div>
                         <span class="osv-time" data-el="time-dur">00:00.0</span>
                     </div>
 
@@ -334,17 +390,18 @@ export class OsvPlayerElement extends HTMLElement {
         this.$qualityBtn = this.querySelector('[data-action="toggle-quality"]');
         this.$tryLrfBtn = this.querySelector('[data-action="try-lrf"]');
         this.$seek = this.querySelector('[data-ctrl="seek"]');
+        this.$scrubberTicks = this.querySelector('[data-el="scrubber-ticks"]');
         this.$timeCur = this.querySelector('[data-el="time-cur"]');
         this.$timeDur = this.querySelector('[data-el="time-dur"]');
         this.$cameraBadge = this.querySelector('[data-el="camera-badge"]');
         this.$specBadge = this.querySelector('[data-el="spec-badge"]');
+        this.$streamBadge = this.querySelector('[data-el="stream-badge"]');
         this.$gpuBadge = this.querySelector('[data-el="gpu-badge"]');
         this.$telemetry = this.querySelector('[data-el="telemetry-pill"]');
         this.$diagGrid = this.querySelector('[data-el="diag-grid"]');
     }
 
     _bindEvents() {
-        // Pointer drag + multi-touch pinch zoom -> forwarded straight to C++ WASM VirtualCamera
         this.$canvas.addEventListener('pointerdown', (e) => {
             this.$canvas.setPointerCapture(e.pointerId);
             this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -368,8 +425,7 @@ export class OsvPlayerElement extends HTMLElement {
                 const pts = [...this._activePointers.values()];
                 const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
                 if (this._pinchDist > 0) {
-                    const delta = (this._pinchDist - dist) * 0.25;
-                    this.engine.zoomDelta(delta);
+                    this.engine.zoomDelta((this._pinchDist - dist) * 0.25);
                 }
                 this._pinchDist = dist;
                 return;
@@ -407,7 +463,6 @@ export class OsvPlayerElement extends HTMLElement {
             }
         });
 
-        // Drag & drop local .OSV / .LRF files
         this.$stage.addEventListener('dragover', (e) => {
             e.preventDefault();
             this.$drop.hidden = false;
@@ -428,7 +483,6 @@ export class OsvPlayerElement extends HTMLElement {
             this.$fileInput.value = '';
         });
 
-        // Delegated action buttons
         this.$stage.addEventListener('click', (e) => {
             const presetBtn = e.target.closest('[data-preset]');
             if (presetBtn) {
@@ -442,10 +496,9 @@ export class OsvPlayerElement extends HTMLElement {
                 case 'step-back': this.decoder?.stepFrame(-1); this._syncPlayButton(); break;
                 case 'step-fwd': this.decoder?.stepFrame(1); this._syncPlayButton(); break;
                 case 'toggle-mute':
-                    if (this.decoder) {
-                        this.decoder.setMuted(!this.decoder.muted);
-                        this._syncMuteButton();
-                    }
+                    this._userState.muted = !this._userState.muted;
+                    this.decoder?.setMuted(this._userState.muted);
+                    this._syncMuteButton();
                     break;
                 case 'open-file': this.$fileInput.click(); break;
                 case 'toggle-drawer':
@@ -471,11 +524,20 @@ export class OsvPlayerElement extends HTMLElement {
             }
         });
 
-        // Controls & sliders
+        // Continuous timeline scrubbing (works seamlessly across concatenated clips!)
+        this.$seek.addEventListener('pointerdown', () => { this._isScrubbing = true; });
+        const commitSeek = () => {
+            this._isScrubbing = false;
+            const frac = Number(this.$seek.value) / 10000;
+            const totalUs = this._getTotalDurationUs();
+            this.seekGlobalUs(frac * totalUs).catch((e) => this._showError(e));
+        };
+        this.$seek.addEventListener('change', commitSeek);
         this.$seek.addEventListener('input', () => {
-            if (!this.decoder) return;
-            const frac = Number(this.$seek.value) / 1000;
-            this.decoder.seek(frac * this.decoder.durationUs);
+            const frac = Number(this.$seek.value) / 10000;
+            const totalUs = this._getTotalDurationUs();
+            const forceHours = totalUs >= 3600e6;
+            this.$timeCur.textContent = formatTime(frac * totalUs * 1e-6, forceHours);
         });
 
         const bindCtrl = (name, fn) => {
@@ -486,7 +548,10 @@ export class OsvPlayerElement extends HTMLElement {
         };
 
         bindCtrl('stab', (el) => this.setStabMode(el.value));
-        bindCtrl('rate', (el) => this.decoder?.setPlaybackRate(Number(el.value)));
+        bindCtrl('rate', (el) => {
+            this._userState.playbackRate = Number(el.value);
+            this.decoder?.setPlaybackRate(this._userState.playbackRate);
+        });
         bindCtrl('hfov', (el) => {
             const v = Number(el.value);
             this.engine?.setHfov(v);
@@ -497,56 +562,71 @@ export class OsvPlayerElement extends HTMLElement {
             this.engine?.setEyeOffset(v);
             this.querySelector('[data-val="eye-offset"]').textContent = v.toFixed(2);
         });
-        bindCtrl('color-in', (el) => this.engine?.setColorInput(Number(el.value)));
-        bindCtrl('color-out', (el) => this.engine?.setColorOutput(Number(el.value)));
+        bindCtrl('color-in', (el) => {
+            this._userState.colorIn = Number(el.value);
+            this.engine?.setColorInput(this._userState.colorIn);
+        });
+        bindCtrl('color-out', (el) => {
+            this._userState.colorOut = Number(el.value);
+            this.engine?.setColorOutput(this._userState.colorOut);
+        });
         bindCtrl('ev', (el) => {
-            const v = Number(el.value);
-            this.engine?.setExposureEv(v);
-            this.querySelector('[data-val="ev"]').textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)} EV`;
+            this._userState.ev = Number(el.value);
+            this.engine?.setExposureEv(this._userState.ev);
+            this.querySelector('[data-val="ev"]').textContent = `${this._userState.ev >= 0 ? '+' : ''}${this._userState.ev.toFixed(1)} EV`;
         });
         bindCtrl('sat', (el) => {
-            const v = Number(el.value);
-            this.engine?.setSaturation(v);
-            this.querySelector('[data-val="sat"]').textContent = v.toFixed(2);
+            this._userState.sat = Number(el.value);
+            this.engine?.setSaturation(this._userState.sat);
+            this.querySelector('[data-val="sat"]').textContent = this._userState.sat.toFixed(2);
         });
-        bindCtrl('cal-slot', (el) => this.engine?.setCalibrationSlot(Number(el.value)));
-        bindCtrl('lens-guard', (el) => this.engine?.setLensProtector(Number(el.value)));
+        bindCtrl('cal-slot', (el) => {
+            this._userState.calSlot = Number(el.value);
+            this.engine?.setCalibrationSlot(this._userState.calSlot);
+        });
+        bindCtrl('lens-guard', (el) => {
+            this._userState.lensGuard = Number(el.value);
+            this.engine?.setLensProtector(this._userState.lensGuard);
+        });
         bindCtrl('feather', (el) => {
-            const v = Number(el.value);
-            this.engine?.setSeamFeather(v);
-            this.querySelector('[data-val="feather"]').textContent = `${v.toFixed(1)}°`;
+            this._userState.feather = Number(el.value);
+            this.engine?.setSeamFeather(this._userState.feather);
+            this.querySelector('[data-val="feather"]').textContent = `${this._userState.feather.toFixed(1)}°`;
         });
         bindCtrl('bias', (el) => {
-            const v = Number(el.value);
-            this.engine?.setSeamBias(v);
-            this.querySelector('[data-val="bias"]').textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)}°`;
+            this._userState.bias = Number(el.value);
+            this.engine?.setSeamBias(this._userState.bias);
+            this.querySelector('[data-val="bias"]').textContent = `${this._userState.bias >= 0 ? '+' : ''}${this._userState.bias.toFixed(1)}°`;
         });
         const updateDbg = () => {
-            const seam = this.querySelector('[data-ctrl="dbg-seam"]').checked;
-            const grid = this.querySelector('[data-ctrl="dbg-grid"]').checked;
-            this.engine?.setDebugFlags(seam, grid);
+            this._userState.dbgSeam = this.querySelector('[data-ctrl="dbg-seam"]').checked;
+            this._userState.dbgGrid = this.querySelector('[data-ctrl="dbg-grid"]').checked;
+            this.engine?.setDebugFlags(this._userState.dbgSeam, this._userState.dbgGrid);
         };
         bindCtrl('dbg-seam', updateDbg);
         bindCtrl('dbg-grid', updateDbg);
 
-        // Keyboard navigation (Space, WASD, Arrows, Q/E roll, +/- zoom, F fullscreen, R reset, H HUD)
         this.$stage.addEventListener('keydown', (e) => {
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
             const k = e.key.toLowerCase();
             if (k === ' ') { e.preventDefault(); this.togglePlay(); return; }
             if (k === 'f') { e.preventDefault(); document.fullscreenElement ? document.exitFullscreen() : this.$stage.requestFullscreen?.(); return; }
-            if (k === 'm') { if (this.decoder) { this.decoder.setMuted(!this.decoder.muted); this._syncMuteButton(); } return; }
+            if (k === 'm') {
+                this._userState.muted = !this._userState.muted;
+                this.decoder?.setMuted(this._userState.muted);
+                this._syncMuteButton();
+                return;
+            }
             if (k === 'r') { this.engine?.setCameraAngles(0, 0, 0); this.setPreset('wide'); return; }
             if (k === 'h') { this._hudVisible = !this._hudVisible; this.$stage.classList.toggle('hud-hidden', !this._hudVisible); return; }
             if (k === ',') { this.decoder?.stepFrame(-1); this._syncPlayButton(); return; }
             if (k === '.') { this.decoder?.stepFrame(1); this._syncPlayButton(); return; }
-            if (k === 'arrowleft') { this.decoder?.seek(this.decoder.getCurrentTimeUs() - 2e6); return; }
-            if (k === 'arrowright') { this.decoder?.seek(this.decoder.getCurrentTimeUs() + 2e6); return; }
+            if (k === 'arrowleft') { this.seekGlobalUs(this._getCurrentGlobalUs() - 5e6).catch(() => {}); return; }
+            if (k === 'arrowright') { this.seekGlobalUs(this._getCurrentGlobalUs() + 5e6).catch(() => {}); return; }
             const presetKeys = ['1', '2', '3', '4', '5', '6', '7'];
             const pIdx = presetKeys.indexOf(k);
             if (pIdx >= 0) {
-                const names = Object.keys(PRESET_NAME_MAP);
-                this.setPreset(names[pIdx]);
+                this.setPreset(Object.keys(PRESET_NAME_MAP)[pIdx]);
                 return;
             }
             this._keys.add(k);
@@ -567,16 +647,408 @@ export class OsvPlayerElement extends HTMLElement {
         this.engine.setKeyVelocity(yaw, pitch, roll, fov);
     }
 
+    // -------------------------------------------------------------------------
+    // Public loading entry points
+    // -------------------------------------------------------------------------
+
+    /**
+     * Load an entire HuggingFace dataset chronologically as ONE continuous video
+     * streamed directly from HuggingFace CDN to the browser over CORS HTTP 206.
+     */
+    async loadHfDataset(datasetId, branch = 'main') {
+        const token = ++this._loadToken;
+        this._teardownAll();
+        this.$error.hidden = true;
+        this._activeSourceMode = 'hf';
+        this._datasetId = datasetId;
+        this._setStatus(`Discovering .OSV clips in ${datasetId}...`);
+
+        await this._ensureRenderer();
+        const { clips } = await fetchHfDatasetClips(datasetId, branch);
+        if (token !== this._loadToken) return;
+
+        this.timeline = new ConcatenatedTimeline(clips);
+        this._renderScrubberTicks();
+
+        // Respect optional ?t=<seconds> query parameter for deep-linking into the continuous stream
+        let startGlobalUs = 0;
+        if (typeof window !== 'undefined') {
+            const params = new URLSearchParams(window.location.search);
+            const tSec = Number(params.get('t') || 0);
+            if (Number.isFinite(tSec) && tSec > 0) startGlobalUs = tSec * 1e6;
+        }
+        const resolved = this.timeline.resolveGlobalUs(startGlobalUs);
+        await this._activatePlaylistClip(resolved.clipIndex, resolved.localTimeUs, this.hasAttribute('autoplay'), token);
+
+        // Silently probe exact durations of remaining clips in background so total timeline is microsecond-exact
+        this._probeRemainingClipsInBackground(token);
+    }
+
     async loadUrl(url) {
+        const token = ++this._loadToken;
+        this._teardownAll();
+        this.$error.hidden = true;
         this._activeSourceMode = (url === this.getAttribute('lrf')) ? 'lrf' : 'osv';
+        this._datasetId = null;
+        this.timeline = null;
+        this.$streamBadge.hidden = true;
+        this.$scrubberTicks.innerHTML = '';
+
+        await this._ensureRenderer();
         const src = new HttpRangeSource(url);
-        await this._loadSource(src, url);
+        const slot = await this._buildClipSlot(src, url, 0, null, token);
+        if (!slot || token !== this._loadToken) return;
+        this._installActiveSlot(slot, 0, this.hasAttribute('autoplay'));
     }
 
     async loadFile(file) {
+        const token = ++this._loadToken;
+        this._teardownAll();
+        this.$error.hidden = true;
         this._activeSourceMode = 'local';
+        this._datasetId = null;
+        this.timeline = null;
+        this.$streamBadge.hidden = true;
+        this.$scrubberTicks.innerHTML = '';
+
+        await this._ensureRenderer();
         const src = new FileByteSource(file);
-        await this._loadSource(src, file.name);
+        const slot = await this._buildClipSlot(src, file.name, 0, null, token);
+        if (!slot || token !== this._loadToken) return;
+        this._installActiveSlot(slot, 0, true);
+    }
+
+    async _ensureRenderer() {
+        if (this.renderer) return;
+        const { shaderBase } = this._resolveAssetUrls();
+        this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase);
+        const preferHdr = (this.getAttribute('hdr') || 'auto') !== 'sdr';
+        await this.renderer.init(preferHdr);
+        this.$gpuBadge.textContent = this.renderer.backendLabel;
+
+        const hdrAttr = this.getAttribute('hdr') || 'auto';
+        if (hdrAttr === 'hdr' || (hdrAttr === 'auto' && this.renderer.hdrActive)) {
+            this._userState.colorOut = OsvColorOutput.HDR_EXTENDED;
+            this.querySelector('[data-ctrl="color-out"]').value = '2';
+        } else if (hdrAttr === 'passthrough') {
+            this._userState.colorOut = OsvColorOutput.PASSTHROUGH;
+            this.querySelector('[data-ctrl="color-out"]').value = '3';
+        }
+    }
+
+    _getOrCreateClipSource(clip) {
+        let src = this._sourceCache.get(clip.url);
+        if (!src) {
+            src = new HttpRangeSource(clip.url, { knownSize: clip.size });
+            this._sourceCache.set(clip.url, src);
+        }
+        return src;
+    }
+
+    async _initEngineForSource(source, token) {
+        const { wasmUrl } = this._resolveAssetUrls();
+        const totalSize = await source.open();
+        if (token !== this._loadToken) return null;
+
+        const engine = await OsvWasmEngine.create(wasmUrl, totalSize);
+        if (token !== this._loadToken) {
+            engine.destroy();
+            return null;
+        }
+
+        let guard = 0;
+        while (engine.phase() !== OsvPhase.READY && engine.phase() !== OsvPhase.ERROR && guard++ < 24) {
+            const req = engine.nextInitRequest();
+            if (!req) break;
+            const bytes = await source.read(req.offset, req.length);
+            if (token !== this._loadToken) {
+                engine.destroy();
+                return null;
+            }
+            if (!engine.feedInitChunk(req.offset, bytes)) {
+                const msg = engine.errorMessage() || 'Failed to parse OSV container';
+                engine.destroy();
+                throw new Error(msg);
+            }
+        }
+        if (engine.phase() !== OsvPhase.READY) {
+            const msg = engine.errorMessage() || 'OSV container failed to initialize';
+            engine.destroy();
+            throw new Error(msg);
+        }
+        return engine;
+    }
+
+    _applyUserStateToEngine(engine, prevCamSnapshot = null) {
+        const st = this._userState;
+        engine.setStabMode(STAB_NAME_MAP[st.stabKey] ?? OsvStabMode.HORIZON_LOCK);
+        if (prevCamSnapshot) {
+            engine.setProjection(prevCamSnapshot.projection);
+            engine.setEyeOffset(prevCamSnapshot.eyeOffset);
+            engine.setHfov(prevCamSnapshot.hfovDeg);
+            engine.setCameraAngles(prevCamSnapshot.yawDeg, prevCamSnapshot.pitchDeg, prevCamSnapshot.rollDeg);
+        } else {
+            engine.applyPreset(PRESET_NAME_MAP[st.presetKey] ?? OsvPreset.WIDE, true);
+        }
+        engine.setColorInput(st.colorIn);
+        engine.setColorOutput(st.colorOut);
+        engine.setExposureEv(st.ev);
+        engine.setSaturation(st.sat);
+        engine.setCalibrationSlot(st.calSlot);
+        engine.setLensProtector(st.lensGuard);
+        engine.setSeamFeather(st.feather);
+        engine.setSeamBias(st.bias);
+        engine.setDebugFlags(st.dbgSeam, st.dbgGrid);
+    }
+
+    async _buildClipSlot(source, label, initialSeekUs, prevCamSnapshot, token, isPlaylistClip = false, clipIndex = 0) {
+        if (!isPlaylistClip || !this.engine) {
+            this._setStatus(`Opening ${label} via CORS 206...`);
+        }
+
+        const engine = await this._initEngineForSource(source, token);
+        if (!engine || token !== this._loadToken) return null;
+
+        const clipInfo = engine.getClipInfo();
+        this._applyUserStateToEngine(engine, prevCamSnapshot);
+
+        if (!isPlaylistClip || !this.engine) {
+            this._setStatus(`Starting ${clipInfo.video0Codec || 'HEVC Main 10'} hardware decode...`);
+        }
+
+        const decoder = new OsvDecoderPipeline(engine, source, clipInfo, {
+            onError: (err) => this._showError(err),
+            onEnded: isPlaylistClip ? () => this._handleClipEnded() : null,
+        });
+        decoder.loop = isPlaylistClip ? false : this._userState.loop;
+        decoder.setMuted(this._userState.muted);
+        decoder.setVolume(this._userState.volume);
+        decoder.setPlaybackRate(this._userState.playbackRate);
+
+        await decoder.init(initialSeekUs);
+        if (token !== this._loadToken) {
+            decoder.dispose();
+            engine.destroy();
+            return null;
+        }
+
+        return { clipIndex, engine, source, decoder, clipInfo, ready: true };
+    }
+
+    _installActiveSlot(slot, clipIndex, autoPlay) {
+        // Dispose outgoing active slot cleanly without interrupting renderer
+        if (this.decoder) this.decoder.dispose();
+        if (this.engine) this.engine.destroy();
+
+        this.engine = slot.engine;
+        this.source = slot.source;
+        this.decoder = slot.decoder;
+        this.clipInfo = slot.clipInfo;
+        this._currentClipIdx = clipIndex;
+
+        if (this.timeline) {
+            this.timeline.setExactDuration(clipIndex, slot.clipInfo.durationUs);
+            this._renderScrubberTicks();
+        }
+
+        const info = slot.clipInfo;
+        const camTitle = info.productName || 'DJI 360';
+        const resLabel = info.layout === OsvLayout.DUAL_TRACK_OSV
+            ? `${info.videoWidth * 2}×${info.videoHeight}`
+            : `${info.videoWidth}×${info.videoHeight}`;
+        this.$cameraBadge.textContent = camTitle;
+        this.$specBadge.textContent = `${resLabel} · ${info.nominalFps.toFixed(0)}fps · ${info.bitDepth}-bit · ${colorModeLabel(info.colorMode)}`;
+        this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder.hwAccelLabel}`;
+
+        const totalUs = this._getTotalDurationUs();
+        this.$timeDur.textContent = formatTime(totalUs * 1e-6, totalUs >= 3600e6);
+
+        if (this.timeline) {
+            const clip = this.timeline.clips[clipIndex];
+            this.$streamBadge.hidden = false;
+            this.$streamBadge.textContent = `${clip.label} · ${clipIndex + 1}/${this.timeline.clips.length} · Direct CORS 206`;
+        } else {
+            this.$streamBadge.hidden = true;
+        }
+
+        const hasLrf = Boolean(this.getAttribute('lrf'));
+        this.$qualityBtn.hidden = !hasLrf || this._activeSourceMode === 'local' || this._activeSourceMode === 'hf';
+        this.$qualityBtn.textContent = this._activeSourceMode === 'lrf' ? 'LRF Proxy' : 'Native OSV';
+        this.$tryLrfBtn.hidden = !hasLrf || this._activeSourceMode === 'lrf';
+
+        this._syncMuteButton();
+        this._hideStatus();
+
+        if (autoPlay) {
+            this.decoder.play();
+        }
+        this._syncPlayButton();
+
+        if (!this._rafId) {
+            this._startRenderLoop();
+        }
+    }
+
+    async _activatePlaylistClip(clipIndex, localTimeUs, shouldPlay, token = this._loadToken) {
+        if (!this.timeline || clipIndex < 0 || clipIndex >= this.timeline.clips.length) return;
+        this._switchingClip = true;
+        this._disposePrewarmSlot();
+
+        const prevCam = this.engine ? this.engine.getCameraInfo() : null;
+        const clip = this.timeline.clips[clipIndex];
+        const source = this._getOrCreateClipSource(clip);
+
+        try {
+            const slot = await this._buildClipSlot(source, clip.baseName, localTimeUs, prevCam, token, true, clipIndex);
+            if (!slot || token !== this._loadToken) return;
+            this._installActiveSlot(slot, clipIndex, shouldPlay);
+        } finally {
+            this._switchingClip = false;
+        }
+    }
+
+    _disposePrewarmSlot() {
+        if (this._prewarmSlot) {
+            this._prewarmSlot.decoder?.dispose();
+            this._prewarmSlot.engine?.destroy();
+            this._prewarmSlot = null;
+        }
+        this._prewarmPromise = null;
+    }
+
+    _nextPlaylistIndex() {
+        if (!this.timeline || this.timeline.clips.length === 0) return -1;
+        const next = this._currentClipIdx + 1;
+        if (next < this.timeline.clips.length) return next;
+        return this._userState.loop ? 0 : -1;
+    }
+
+    _maybePrewarmNextClip() {
+        if (!this.timeline || this.timeline.clips.length <= 1 || this._switchingClip) return;
+        if (this._prewarmSlot || this._prewarmPromise || !this.decoder || !this.decoder.playing) return;
+
+        const remainingUs = this.decoder.durationUs - this.decoder.getCurrentTimeUs();
+        // Start pre-warming the next clip 8 seconds before the boundary so Frame 0 is already in VRAM
+        if (remainingUs > 8e6) return;
+
+        const nextIdx = this._nextPlaylistIndex();
+        if (nextIdx < 0) return;
+
+        const token = this._loadToken;
+        const clip = this.timeline.clips[nextIdx];
+        const src = this._getOrCreateClipSource(clip);
+        const camSnap = this.engine ? this.engine.getCameraInfo() : null;
+
+        this._prewarmPromise = this._buildClipSlot(src, clip.baseName, 0, camSnap, token, true, nextIdx)
+            .then((slot) => {
+                if (slot && token === this._loadToken) {
+                    this._prewarmSlot = slot;
+                }
+            })
+            .catch(() => {
+                // Will retry on boundary transition if network hiccuped
+            })
+            .finally(() => {
+                this._prewarmPromise = null;
+            });
+    }
+
+    async _handleClipEnded() {
+        if (!this.timeline || this._switchingClip) return;
+        const nextIdx = this._nextPlaylistIndex();
+        if (nextIdx < 0) {
+            this.pause();
+            return;
+        }
+
+        // Single-clip dataset with loop enabled: just rewind seamlessly
+        if (nextIdx === this._currentClipIdx) {
+            await this.decoder.seek(0, true);
+            return;
+        }
+
+        const token = this._loadToken;
+        // Wait briefly if pre-warming is almost done
+        if (this._prewarmPromise) {
+            await this._prewarmPromise;
+        }
+        if (token !== this._loadToken) return;
+
+        if (this._prewarmSlot && this._prewarmSlot.clipIndex === nextIdx && this._prewarmSlot.ready) {
+            const slot = this._prewarmSlot;
+            this._prewarmSlot = null;
+            // Sync exact latest yaw/pitch/FOV right at the cut frame for 100% continuity
+            const latestCam = this.engine ? this.engine.getCameraInfo() : null;
+            this._applyUserStateToEngine(slot.engine, latestCam);
+            this._installActiveSlot(slot, nextIdx, true);
+            return;
+        }
+
+        // Fallback if user seeked near the end before prewarm completed
+        await this._activatePlaylistClip(nextIdx, 0, true, token);
+    }
+
+    async _probeRemainingClipsInBackground(token) {
+        if (!this.timeline) return;
+        for (let i = 0; i < this.timeline.clips.length; i++) {
+            if (token !== this._loadToken) return;
+            const clip = this.timeline.clips[i];
+            if (clip.durationExact) continue;
+            try {
+                const src = this._getOrCreateClipSource(clip);
+                const eng = await this._initEngineForSource(src, token);
+                if (!eng || token !== this._loadToken) return;
+                const info = eng.getClipInfo();
+                eng.destroy();
+                if (info && info.durationUs > 0) {
+                    this.timeline.setExactDuration(i, info.durationUs);
+                    this._renderScrubberTicks();
+                    const totalUs = this._getTotalDurationUs();
+                    this.$timeDur.textContent = formatTime(totalUs * 1e-6, totalUs >= 3600e6);
+                }
+            } catch {
+                // Keep proportional bitrate estimate if a background probe fails transiently
+            }
+        }
+    }
+
+    _renderScrubberTicks() {
+        if (!this.timeline) {
+            this.$scrubberTicks.innerHTML = '';
+            return;
+        }
+        const bounds = this.timeline.boundaryFractions();
+        this.$scrubberTicks.innerHTML = bounds
+            .map((b) => `<span class="osv-tick" style="left:${(b.fraction * 100).toFixed(3)}%" title="Part ${b.index + 1}: ${b.label}"></span>`)
+            .join('');
+    }
+
+    _getTotalDurationUs() {
+        if (this.timeline) return this.timeline.totalDurationUs;
+        return this.decoder ? this.decoder.durationUs : 1;
+    }
+
+    _getCurrentGlobalUs() {
+        const localUs = this.decoder ? this.decoder.getCurrentTimeUs() : 0;
+        if (this.timeline) {
+            return this.timeline.toGlobalUs(this._currentClipIdx, localUs);
+        }
+        return localUs;
+    }
+
+    async seekGlobalUs(globalUs) {
+        if (!this.decoder) return;
+        const wasPlaying = this.decoder.playing;
+        if (!this.timeline) {
+            await this.decoder.seek(globalUs, wasPlaying);
+            return;
+        }
+        const { clipIndex, localTimeUs } = this.timeline.resolveGlobalUs(globalUs);
+        if (clipIndex === this._currentClipIdx) {
+            await this.decoder.seek(localTimeUs, wasPlaying);
+        } else {
+            await this._activatePlaylistClip(clipIndex, localTimeUs, wasPlaying, this._loadToken);
+        }
     }
 
     async _toggleOsvLrfSource() {
@@ -590,111 +1062,12 @@ export class OsvPlayerElement extends HTMLElement {
         }
     }
 
-    async _loadSource(source, label) {
-        const token = ++this._loadToken;
-        this._teardownPlayback();
-        this.$error.hidden = true;
-        this._setStatus(`Probing ${label}...`);
-
-        const { wasmUrl, shaderBase } = this._resolveAssetUrls();
-
-        // 1. Initialize WebGPU / WebGL2 GPU renderer once
-        if (!this.renderer) {
-            this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase);
-            const preferHdr = (this.getAttribute('hdr') || 'auto') !== 'sdr';
-            await this.renderer.init(preferHdr);
-            this.$gpuBadge.textContent = this.renderer.backendLabel;
-        }
-
-        // 2. Open byte source (HTTP Range probe or local File.slice)
-        const totalSize = await source.open();
-        if (token !== this._loadToken) return;
-        this.source = source;
-
-        // 3. Instantiate freestanding C++23 WASM PlayerEngine
-        this._setStatus('Parsing .OSV container & calibration in C++ WASM...');
-        const engine = await OsvWasmEngine.create(wasmUrl, totalSize);
-        if (token !== this._loadToken) {
-            engine.destroy();
-            return;
-        }
-        this.engine = engine;
-
-        // 4. Drive C++ streaming ISOBMFF + camd + djmd initialization via Range requests
-        let guard = 0;
-        while (engine.phase() !== OsvPhase.READY && engine.phase() !== OsvPhase.ERROR && guard++ < 24) {
-            const req = engine.nextInitRequest();
-            if (!req) break;
-            const bytes = await source.read(req.offset, req.length);
-            if (token !== this._loadToken) return;
-            if (!engine.feedInitChunk(req.offset, bytes)) {
-                throw new Error(engine.errorMessage() || 'Failed to parse OSV container');
-            }
-        }
-        if (engine.phase() !== OsvPhase.READY) {
-            throw new Error(engine.errorMessage() || 'OSV container failed to initialize');
-        }
-
-        const info = engine.getClipInfo();
-        this.clipInfo = info;
-
-        // 5. Apply initial attributes (preset, stabilization, HDR output)
-        const initStab = this.getAttribute('stab') || 'horizon';
-        const initPreset = this.getAttribute('preset') || 'wide';
-        const hdrAttr = this.getAttribute('hdr') || 'auto';
-        this.setStabMode(initStab);
-        this.setPreset(initPreset, true);
-        if (hdrAttr === 'hdr' || (hdrAttr === 'auto' && this.renderer.hdrActive)) {
-            engine.setColorOutput(OsvColorOutput.HDR_EXTENDED);
-            this.querySelector('[data-ctrl="color-out"]').value = '2';
-        } else if (hdrAttr === 'passthrough') {
-            engine.setColorOutput(OsvColorOutput.PASSTHROUGH);
-            this.querySelector('[data-ctrl="color-out"]').value = '3';
-        }
-
-        // Update top badges & quality switcher
-        const camTitle = info.productName || 'DJI 360';
-        const resLabel = info.layout === OsvLayout.DUAL_TRACK_OSV
-            ? `${info.videoWidth * 2}×${info.videoHeight} (${info.videoWidth}² ×2)`
-            : `${info.videoWidth}×${info.videoHeight}`;
-        this.$cameraBadge.textContent = camTitle;
-        this.$specBadge.textContent = `${resLabel} · ${info.nominalFps.toFixed(0)}fps · ${info.bitDepth}-bit · ${colorModeLabel(info.colorMode)}`;
-        this.$timeDur.textContent = formatTime(info.durationUs * 1e-6);
-
-        const hasLrf = Boolean(this.getAttribute('lrf'));
-        this.$qualityBtn.hidden = !hasLrf || this._activeSourceMode === 'local';
-        this.$qualityBtn.textContent = this._activeSourceMode === 'lrf' ? 'LRF Proxy' : 'Native OSV';
-        this.$tryLrfBtn.hidden = !hasLrf || this._activeSourceMode === 'lrf';
-
-        // 6. Initialize dual hardware WebCodecs / MSE decoder pipeline
-        this._setStatus(`Configuring ${info.video0Codec || 'HEVC'} hardware decoder...`);
-        const decoder = new OsvDecoderPipeline(engine, source, info, {
-            onError: (err) => this._showError(err),
-        });
-        decoder.loop = this.getAttribute('loop') !== 'false';
-        decoder.setMuted(this.getAttribute('muted') !== 'false');
-        await decoder.init();
-        if (token !== this._loadToken) {
-            decoder.dispose();
-            return;
-        }
-        this.decoder = decoder;
-        this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${decoder.hwAccelLabel}`;
-        this._syncMuteButton();
-        this._hideStatus();
-
-        if (this.hasAttribute('autoplay')) {
-            this.play();
-        }
-        this._syncPlayButton();
-        this._startRenderLoop();
-    }
-
-    _teardownPlayback() {
+    _teardownAll() {
         if (this._rafId) {
             cancelAnimationFrame(this._rafId);
             this._rafId = 0;
         }
+        this._disposePrewarmSlot();
         if (this.decoder) {
             this.decoder.dispose();
             this.decoder = null;
@@ -705,6 +1078,8 @@ export class OsvPlayerElement extends HTMLElement {
         }
         this.source = null;
         this.clipInfo = null;
+        for (const s of this._sourceCache.values()) s.clearCache();
+        this._sourceCache.clear();
     }
 
     play() {
@@ -724,11 +1099,12 @@ export class OsvPlayerElement extends HTMLElement {
     }
 
     seek(seconds) {
-        this.decoder?.seek(seconds * 1e6);
+        this.seekGlobalUs(seconds * 1e6).catch((e) => this._showError(e));
     }
 
     setPreset(name, immediate = false) {
         const key = String(name || 'wide').toLowerCase();
+        this._userState.presetKey = key;
         const id = PRESET_NAME_MAP[key] ?? OsvPreset.WIDE;
         this.engine?.applyPreset(id, immediate);
         this.querySelectorAll('[data-preset]').forEach((b) => {
@@ -738,6 +1114,7 @@ export class OsvPlayerElement extends HTMLElement {
 
     setStabMode(name) {
         const key = String(name || 'horizon').toLowerCase();
+        this._userState.stabKey = key;
         const id = STAB_NAME_MAP[key] ?? OsvStabMode.HORIZON_LOCK;
         this.engine?.setStabMode(id);
         const sel = this.querySelector('[data-ctrl="stab"]');
@@ -749,7 +1126,7 @@ export class OsvPlayerElement extends HTMLElement {
     }
 
     _syncMuteButton() {
-        this.$muteBtn.textContent = this.decoder?.muted ? '🔇' : '🔊';
+        this.$muteBtn.textContent = this._userState.muted ? '🔇' : '🔊';
     }
 
     _setStatus(msg) {
@@ -781,14 +1158,14 @@ export class OsvPlayerElement extends HTMLElement {
             const { width, height } = this.renderer.resizeToDisplaySize();
             const pair = this.decoder.acquireFramePair();
 
-            // Single C++ WASM call advances camera physics + 1kHz IMU stabilizer + packs 400B uniforms
-            const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
+            // Pre-warm the next chronological clip before reaching the boundary
+            this._maybePrewarmNextClip();
 
+            const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
             if (pair.frame0) {
                 this.renderer.render(uniforms, pair.frame0, pair.frame1);
             }
 
-            // Update FPS & lightweight HUD readouts ~10x/sec
             this._fpsAcc += dtSec;
             this._fpsFrames++;
             if (this._fpsAcc >= 0.5) {
@@ -805,13 +1182,19 @@ export class OsvPlayerElement extends HTMLElement {
         this._rafId = requestAnimationFrame(tick);
     }
 
-    _updateHud(timeUs) {
+    _updateHud(localTimeUs) {
         if (!this.engine || !this.decoder || !this.clipInfo) return;
-        const sec = timeUs * 1e-6;
-        this.$timeCur.textContent = formatTime(sec);
-        const frac = Math.max(0, Math.min(1, timeUs / this.decoder.durationUs));
-        if (document.activeElement !== this.$seek) {
-            this.$seek.value = String(Math.round(frac * 1000));
+        const totalUs = this._getTotalDurationUs();
+        const globalUs = this.timeline
+            ? this.timeline.toGlobalUs(this._currentClipIdx, localTimeUs)
+            : localTimeUs;
+        const forceHours = totalUs >= 3600e6;
+
+        if (!this._isScrubbing) {
+            this.$timeCur.textContent = formatTime(globalUs * 1e-6, forceHours);
+            this.$timeDur.textContent = formatTime(totalUs * 1e-6, forceHours);
+            const frac = Math.max(0, Math.min(1, globalUs / totalUs));
+            this.$seek.value = String(Math.round(frac * 10000));
         }
 
         const cam = this.engine.getCameraInfo();
@@ -820,12 +1203,23 @@ export class OsvPlayerElement extends HTMLElement {
                 `YAW ${cam.yawDeg.toFixed(0)}° · PITCH ${cam.pitchDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}° · ${this._measuredFps.toFixed(0)} fps`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
+                const totalReqs = this.timeline
+                    ? [...this._sourceCache.values()].reduce((a, s) => a + s.totalRequests, 0)
+                    : this.source.totalRequests;
+                const totalFetched = this.timeline
+                    ? [...this._sourceCache.values()].reduce((a, s) => a + s.totalBytesFetched, 0)
+                    : this.source.totalBytesFetched;
+                const prewarmStr = this._prewarmSlot
+                    ? `Ready (Part ${this._prewarmSlot.clipIndex + 1})`
+                    : (this._prewarmPromise ? 'Loading...' : 'Standby');
                 this.$diagGrid.innerHTML = `
                     <div><span>Codec</span><b>${info.video0Codec || '-'}</b></div>
                     <div><span>Audio</span><b>${info.audioCodec || 'None'} (${info.audioSampleRate || 0} Hz)</b></div>
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>
-                    <div><span>Range I/O</span><b>${this.source.totalRequests} req · ${formatBytes(this.source.totalBytesFetched)}</b></div>
+                    <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}</b></div>
+                    ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}</b></div>` : ''}
+                    ${this.timeline ? `<div><span>Next Clip Buffer</span><b>${prewarmStr}</b></div>` : ''}
                     <div><span>Dropped</span><b>${info.droppedFrames} file / ${this.decoder.droppedFrames} gpu</b></div>
                 `;
             }

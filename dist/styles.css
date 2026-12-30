@@ -103,6 +103,16 @@ osv-player.osv-player-host {
     color: #7dd3fc;
 }
 
+.osv-badge-stream {
+    color: #86efac;
+    border-color: rgba(134, 239, 172, 0.35);
+    background: rgba(16, 42, 28, 0.72);
+}
+
+.osv-badge[hidden] {
+    display: none;
+}
+
 .osv-telemetry-pill {
     font-family: var(--osv-mono);
     font-size: 11px;
@@ -176,11 +186,38 @@ osv-player.osv-player-host {
     text-align: center;
 }
 
-.osv-scrubber {
+.osv-scrubber-wrap {
+    position: relative;
     flex: 1;
+    display: flex;
+    align-items: center;
+}
+
+.osv-scrubber-ticks {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+}
+
+.osv-tick {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 2px;
+    height: 11px;
+    border-radius: 1px;
+    background: rgba(251, 146, 60, 0.85);
+    box-shadow: 0 0 6px rgba(251, 146, 60, 0.65);
+}
+
+.osv-scrubber {
+    width: 100%;
     accent-color: var(--osv-accent);
     cursor: pointer;
     height: 5px;
+    position: relative;
+    z-index: 1;
 }
 
 .osv-bar-row {

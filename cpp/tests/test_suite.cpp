@@ -111,6 +111,17 @@ void test_kannala_brandt_roundtrip() {
     EXPECT_NEAR(m6k.fx, 829.3612, 1e-3);
     EXPECT_NEAR(m6k.cx, 1500.0, 1e-3);
 
+    // Check real Osmo 360 II (OQ102) master-camera-frame extrinsics (master = I, slave = 180 deg Y)
+    osv::DewarpParams oq102_m = cal1;
+    oq102_m.cam_extri_q = osv::Quat::identity();
+    oq102_m.has_quat    = true;
+    auto m_oq102        = osv::scale_lens_to_stream(oq102_m, 3840, 3840, 0.0f, false);
+    // Master optical axis (+z_lens) must map to body -Y, and world +Z up must map to -y_lens (top of image)
+    osv::Vec3 dl_fwd = m_oq102.r_lens * osv::Vec3{0.0, -1.0, 0.0};
+    osv::Vec3 dl_up  = m_oq102.r_lens * osv::Vec3{0.0, 0.0, 1.0};
+    EXPECT_NEAR(dl_fwd.z, 1.0, 1e-6);
+    EXPECT_NEAR(dl_up.y, -1.0, 1e-6);
+
     std::printf("[PASS] test_kannala_brandt_roundtrip\n");
 }
 

@@ -164,8 +164,10 @@ void OsvDemuxer::format_hevc_codec_string(ByteSpan hvcc, uint32_t fourcc_tag,
     out.append_char(tier_flag ? 'H' : 'L');
     out.append_uint(level_idc);
 
-    // Trailing zero constraint bytes omitted per RFC 6381 / ISO 14496-15
-    int last_nz = -1;
+    // Trailing zero constraint bytes omitted per RFC 6381 / ISO 14496-15;
+    // keep a single ".0" if all 6 constraint bytes are zero (e.g. Osmo 360 II H186)
+    // so strict WebCodecs / MSE parsers always accept the codec string.
+    int last_nz = 0;
     for (int i = 5; i >= 0; --i) {
         if (hvcc[6 + i] != 0) {
             last_nz = i;
@@ -252,7 +254,14 @@ bool OsvDemuxer::next_init_request(ByteRange& out_range) const noexcept {
         case DemuxPhase::NeedProbe: {
             if (probe_cursor_ >= file_size_) return false;
             uint64_t rem = file_size_ - probe_cursor_;
-            out_range = {probe_cursor_, rem < kProbeChunk ? rem : kProbeChunk};
+            // After skipping 'mdat' on a large recording (e.g. 50 GB 8K60 clip), the remaining
+            // tail holds 'moov' (+ optional 'camd'). If <= 32 MiB, fetch it in one Range request
+            // to eliminate an extra round-trip and avoid re-downloading the first 64 KiB.
+            if (probe_cursor_ > 0 && rem <= (32ull * 1024ull * 1024ull)) {
+                out_range = {probe_cursor_, rem};
+            } else {
+                out_range = {probe_cursor_, rem < kProbeChunk ? rem : kProbeChunk};
+            }
             return true;
         }
         case DemuxPhase::NeedMoov: {

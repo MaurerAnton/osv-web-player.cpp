@@ -1,46 +1,65 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Anton Maurer
 //
-// Random-access byte source for streaming multi-gigabyte .OSV files via HTTP
-// Range requests (with bounded LRU block cache) or local File.slice() reads.
+// Random-access byte source for direct browser CORS HTTP 206 Byte-Range streaming
+// (with HuggingFace signed CDN URL reuse, LRU block cache & background prefetch)
+// and zero-copy local File.slice() reads.
 
 export class HttpRangeSource {
     /**
      * @param {string} url
-     * @param {number} maxCacheBytes
+     * @param {number | { knownSize?: number, maxCacheBytes?: number }} [opts]
      */
-    constructor(url, maxCacheBytes = 96 * 1024 * 1024) {
+    constructor(url, opts = {}) {
+        const cfg = typeof opts === 'number' ? { maxCacheBytes: opts } : (opts || {});
         this.url = url;
-        this.size = 0;
-        this.supportsRanges = false;
-        this.maxCacheBytes = maxCacheBytes;
+        this._directUrl = null; // Cached redirected signed CDN URL (e.g. us.aws.cdn.hf.co)
+        this.size = Number(cfg.knownSize || 0);
+        this.supportsRanges = this.size > 0;
+        this.maxCacheBytes = cfg.maxCacheBytes || 128 * 1024 * 1024;
         this.cachedBytes = 0;
         /** @type {Map<string, {offset: number, length: number, data: Uint8Array}>} */
         this.cache = new Map();
+        /** @type {Map<string, Promise<Uint8Array>>} */
+        this._inFlight = new Map();
         this.totalRequests = 0;
         this.totalBytesFetched = 0;
         this._fullFallback = null;
     }
 
     async open() {
-        // First try HEAD for Content-Length & Accept-Ranges
+        // Skip HEAD/0-0 probe when exact size is already known (e.g. from HuggingFace Hub API)
+        if (this.size > 0) {
+            this.supportsRanges = true;
+            return this.size;
+        }
+
         try {
-            const head = await fetch(this.url, { method: 'HEAD' });
+            const head = await fetch(this.url, {
+                method: 'HEAD',
+                mode: 'cors',
+                credentials: 'omit',
+            });
             if (head.ok) {
-                const len = Number(head.headers.get('content-length') || 0);
+                const len = Number(head.headers.get('content-length') || head.headers.get('x-linked-size') || 0);
                 const ar = (head.headers.get('accept-ranges') || '').toLowerCase();
                 if (len > 0) {
                     this.size = len;
                     this.supportsRanges = ar.includes('bytes');
+                    if (head.url && head.url !== this.url) {
+                        this._directUrl = head.url;
+                    }
                 }
             }
         } catch {
-            // Some CORS configs block HEAD; probe with 1-byte Range request below
+            // Some CORS configs restrict HEAD; probe via 1-byte Range request below
         }
 
         if (!this.size || !this.supportsRanges) {
             const resp = await fetch(this.url, {
                 headers: { Range: 'bytes=0-0' },
+                mode: 'cors',
+                credentials: 'omit',
             });
             if (resp.status === 206) {
                 const cr = resp.headers.get('content-range') || '';
@@ -49,9 +68,11 @@ export class HttpRangeSource {
                     this.size = Number(m[1]);
                     this.supportsRanges = true;
                 }
+                if (resp.url && resp.url !== this.url) {
+                    this._directUrl = resp.url;
+                }
                 await resp.arrayBuffer();
             } else if (resp.ok) {
-                // Static server ignored Range header and sent the whole file (fine for small clips)
                 const buf = new Uint8Array(await resp.arrayBuffer());
                 this.size = buf.byteLength;
                 this.supportsRanges = false;
@@ -69,52 +90,109 @@ export class HttpRangeSource {
         return this.size;
     }
 
+    _lookupCache(offset, length) {
+        for (const [key, entry] of this.cache) {
+            if (offset >= entry.offset && offset + length <= entry.offset + entry.length) {
+                this.cache.delete(key);
+                this.cache.set(key, entry);
+                const rel = offset - entry.offset;
+                return entry.data.subarray(rel, rel + length);
+            }
+        }
+        return null;
+    }
+
     /**
-     * Fetch byte range [offset, offset + length) with LRU reuse.
+     * Fetch byte range [offset, offset + length) via direct CORS HTTP 206 with LRU reuse.
      * @param {number} offset
      * @param {number} length
      * @param {AbortSignal} [signal]
      * @returns {Promise<Uint8Array>}
      */
     async read(offset, length, signal) {
-        const clampedOff = Math.max(0, Math.min(offset, this.size));
-        const clampedLen = Math.max(0, Math.min(length, this.size - clampedOff));
+        const clampedOff = Math.max(0, Math.min(Math.floor(offset), this.size));
+        const clampedLen = Math.max(0, Math.min(Math.ceil(length), this.size - clampedOff));
         if (clampedLen === 0) return new Uint8Array(0);
 
         if (this._fullFallback) {
             return this._fullFallback.subarray(clampedOff, clampedOff + clampedLen);
         }
 
-        // Check if any cached span fully covers [clampedOff, clampedOff + clampedLen)
-        for (const [key, entry] of this.cache) {
-            if (clampedOff >= entry.offset && clampedOff + clampedLen <= entry.offset + entry.length) {
-                // Refresh LRU order
-                this.cache.delete(key);
-                this.cache.set(key, entry);
-                const rel = clampedOff - entry.offset;
-                return entry.data.subarray(rel, rel + clampedLen);
-            }
+        const cached = this._lookupCache(clampedOff, clampedLen);
+        if (cached) return cached;
+
+        const key = `${clampedOff}:${clampedLen}`;
+        if (this._inFlight.has(key)) {
+            const shared = await this._inFlight.get(key);
+            return shared.byteLength > clampedLen ? shared.subarray(0, clampedLen) : shared;
         }
 
-        const endInclusive = clampedOff + clampedLen - 1;
-        const resp = await fetch(this.url, {
-            headers: { Range: `bytes=${clampedOff}-${endInclusive}` },
+        const promise = this._fetchRangeInternal(clampedOff, clampedLen, signal);
+        this._inFlight.set(key, promise);
+        try {
+            const data = await promise;
+            return data.byteLength > clampedLen ? data.subarray(0, clampedLen) : data;
+        } finally {
+            this._inFlight.delete(key);
+        }
+    }
+
+    /**
+     * Kick off a non-blocking background HTTP 206 prefetch into the LRU cache.
+     */
+    prefetch(offset, length) {
+        const clampedOff = Math.max(0, Math.min(Math.floor(offset), this.size));
+        const clampedLen = Math.max(0, Math.min(Math.ceil(length), this.size - clampedOff));
+        if (clampedLen === 0 || this._fullFallback) return;
+        if (this._lookupCache(clampedOff, clampedLen)) return;
+        const key = `${clampedOff}:${clampedLen}`;
+        if (this._inFlight.has(key)) return;
+        const p = this._fetchRangeInternal(clampedOff, clampedLen, undefined).catch(() => new Uint8Array(0));
+        this._inFlight.set(key, p);
+        p.finally(() => this._inFlight.delete(key));
+    }
+
+    async _fetchRangeInternal(offset, length, signal) {
+        const endInclusive = offset + length - 1;
+        const targetUrl = this._directUrl || this.url;
+
+        let resp = await fetch(targetUrl, {
+            headers: { Range: `bytes=${offset}-${endInclusive}` },
+            mode: 'cors',
+            credentials: 'omit',
             signal,
         });
-        if (resp.status !== 206 && resp.status !== 200) {
-            throw new Error(`HTTP ${resp.status} fetching range ${clampedOff}-${endInclusive}`);
+
+        // If a cached signed CDN URL expired (401/403/404), re-resolve via primary URL once
+        if (this._directUrl && (resp.status === 401 || resp.status === 403 || resp.status === 404)) {
+            this._directUrl = null;
+            resp = await fetch(this.url, {
+                headers: { Range: `bytes=${offset}-${endInclusive}` },
+                mode: 'cors',
+                credentials: 'omit',
+                signal,
+            });
         }
+
+        if (resp.status !== 206 && resp.status !== 200) {
+            throw new Error(`HTTP ${resp.status} fetching bytes=${offset}-${endInclusive}`);
+        }
+
+        if (resp.url && resp.url !== this.url && !this._directUrl) {
+            this._directUrl = resp.url;
+        }
+
         const buf = new Uint8Array(await resp.arrayBuffer());
         this.totalRequests++;
         this.totalBytesFetched += buf.byteLength;
 
         if (resp.status === 200 && buf.byteLength === this.size) {
             this._fullFallback = buf;
-            return buf.subarray(clampedOff, clampedOff + clampedLen);
+            return buf.subarray(offset, offset + length);
         }
 
-        this._putCache(clampedOff, buf);
-        return buf.byteLength > clampedLen ? buf.subarray(0, clampedLen) : buf;
+        this._putCache(offset, buf);
+        return buf;
     }
 
     _putCache(offset, data) {
@@ -161,5 +239,6 @@ export class FileByteSource {
         return new Uint8Array(ab);
     }
 
+    prefetch() {}
     clearCache() {}
 }

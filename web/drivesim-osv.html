@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (C) 2026 Anton Maurer -->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DriveSim 8K60 360° OSV — osv-web-player.cpp</title>
+    <meta name="description" content="Direct browser 8K 60fps 10-bit DJI Osmo 360 II .OSV streaming player powered by C++23 WebAssembly and WebGPU.">
+    <link rel="stylesheet" href="./styles.css">
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: #05070b;
+            overflow: hidden;
+        }
+        .osv-fullscreen-shell {
+            display: flex;
+            flex-direction: column;
+            width: 100vw;
+            height: 100vh;
+            height: 100dvh;
+        }
+        .osv-slim-nav {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 8px 16px;
+            background: rgba(7, 10, 16, 0.96);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            font-size: 12px;
+            color: #98a4b8;
+            flex-shrink: 0;
+        }
+        .osv-slim-nav-left {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .osv-slim-nav strong {
+            color: #f3f6fc;
+            font-size: 13px;
+            letter-spacing: -0.01em;
+        }
+        .osv-slim-nav a {
+            color: #7dd3fc;
+            text-decoration: none;
+        }
+        .osv-slim-nav a:hover {
+            text-decoration: underline;
+        }
+        .osv-slim-nav-right {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            flex-wrap: wrap;
+        }
+        .osv-player-wrap {
+            flex: 1;
+            min-height: 0;
+            width: 100%;
+        }
+        .osv-player-wrap osv-player {
+            border-radius: 0;
+        }
+    </style>
+</head>
+<body class="osv-demo-page">
+    <div class="osv-fullscreen-shell">
+        <header class="osv-slim-nav">
+            <div class="osv-slim-nav-left">
+                <a href="https://drivesim.org/">← drivesim.org</a>
+                <span>·</span>
+                <strong>City 8K60 360° 10-bit Stream</strong>
+                <span>(C++23 WASM + WebGPU)</span>
+            </div>
+            <div class="osv-slim-nav-right">
+                <a href="https://huggingface.co/datasets/drivesim/city_8k60_360/tree/main" target="_blank" rel="noopener">Dataset (Direct CORS 206)</a>
+                <a href="https://github.com/MaurerAnton/osv-web-player.cpp" target="_blank" rel="noopener">Source (AGPL-3.0-only)</a>
+            </div>
+        </header>
+
+        <main class="osv-player-wrap">
+            <osv-player
+                id="player"
+                hf-dataset="drivesim/city_8k60_360"
+                hf-branch="main"
+                wasm-url="./osv_core.wasm"
+                shader-base="."
+                stab="horizon"
+                preset="wide"
+                hdr="auto"
+                autoplay
+                loop
+                muted>
+            </osv-player>
+        </main>
+    </div>
+
+    <script type="module" src="./osv-player.js"></script>
+</body>
+</html>
