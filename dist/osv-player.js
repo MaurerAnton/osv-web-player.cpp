@@ -1126,6 +1126,10 @@ export class OsvPlayerElement extends HTMLElement {
         this.$error.hidden = true;
         if (this.decoder) {
             this.decoder._recoveryCount = 0;
+            this.decoder._lastDecoderError = '';
+            if (this.decoder._configTiers?.length > 0) {
+                this.decoder._applyConfigTier(0);
+            }
             this._setStatus('Resuming stream...');
             try {
                 await this.decoder.seek(this.decoder.currentTimeUs, true);

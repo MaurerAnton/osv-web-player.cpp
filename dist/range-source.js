@@ -16,7 +16,7 @@ export class HttpRangeSource {
         this._directUrl = null; // Cached redirected signed CDN URL (e.g. us.aws.cdn.hf.co)
         this.size = Number(cfg.knownSize || 0);
         this.supportsRanges = this.size > 0;
-        this.maxCacheBytes = cfg.maxCacheBytes || 192 * 1024 * 1024;
+        this.maxCacheBytes = cfg.maxCacheBytes || 96 * 1024 * 1024;
         this.cachedBytes = 0;
         /** @type {Map<string, {offset: number, length: number, data: Uint8Array}>} */
         this.cache = new Map();
@@ -194,11 +194,16 @@ export class HttpRangeSource {
                 throw abortErr;
             }
 
-            // Combine caller abort signal with a 25s per-attempt stall guard
+            // Combine caller abort signal with fast stall detection:
+            // 8s max for response headers, then 4s max zero-byte inactivity during body read
             const timeoutCtrl = new AbortController();
             const onCallerAbort = () => timeoutCtrl.abort();
             if (signal) signal.addEventListener('abort', onCallerAbort, { once: true });
-            const timer = setTimeout(() => timeoutCtrl.abort(), 25000);
+            let timer = setTimeout(() => timeoutCtrl.abort(), 8000);
+            const resetStallTimer = (ms) => {
+                clearTimeout(timer);
+                timer = setTimeout(() => timeoutCtrl.abort(), ms);
+            };
 
             try {
                 const targetUrl = (attempt === 0 && this._directUrl) ? this._directUrl : this.url;
@@ -209,10 +214,11 @@ export class HttpRangeSource {
                     signal: timeoutCtrl.signal,
                 });
 
-                // If a cached signed CDN URL expired (401/403/404), re-resolve via primary URL immediately
+                // If a cached signed CDN URL expired (401/403/404/429), re-resolve via primary URL immediately
                 if (this._directUrl && targetUrl === this._directUrl &&
-                    (resp.status === 401 || resp.status === 403 || resp.status === 404)) {
+                    (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 429)) {
                     this._directUrl = null;
+                    resetStallTimer(8000);
                     resp = await fetch(this.url, {
                         headers: { Range: `bytes=${offset}-${endInclusive}` },
                         mode: 'cors',
@@ -229,7 +235,36 @@ export class HttpRangeSource {
                     this._directUrl = resp.url;
                 }
 
-                const buf = new Uint8Array(await resp.arrayBuffer());
+                // Stream response body with per-chunk 4s inactivity watchdog so a stalled
+                // HTTP/2 stream aborts and retries immediately instead of hanging 25s!
+                let buf;
+                if (resp.body && typeof resp.body.getReader === 'function' && resp.status === 206) {
+                    const reader = resp.body.getReader();
+                    const out = new Uint8Array(length);
+                    let filled = 0;
+                    resetStallTimer(4500);
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            if (value && value.byteLength > 0) {
+                                resetStallTimer(4500);
+                                const take = Math.min(value.byteLength, length - filled);
+                                if (take > 0) {
+                                    out.set(take === value.byteLength ? value : value.subarray(0, take), filled);
+                                    filled += take;
+                                }
+                            }
+                        }
+                    } finally {
+                        try { reader.releaseLock(); } catch {}
+                    }
+                    buf = filled === length ? out : out.subarray(0, filled);
+                } else {
+                    resetStallTimer(15000);
+                    buf = new Uint8Array(await resp.arrayBuffer());
+                }
+
                 this.totalRequests++;
                 this.totalBytesFetched += buf.byteLength;
 
@@ -251,10 +286,10 @@ export class HttpRangeSource {
                     abortErr.name = 'AbortError';
                     throw abortErr;
                 }
-                // Clear cached signed CDN URL on failure so retry re-resolves cleanly
+                // Clear cached signed CDN URL on failure/stall so retry opens a fresh stream
                 this._directUrl = null;
                 if (attempt + 1 < maxAttempts) {
-                    await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+                    await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
                 }
             } finally {
                 clearTimeout(timer);

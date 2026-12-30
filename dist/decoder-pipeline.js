@@ -64,9 +64,9 @@ export class OsvDecoderPipeline {
         // Keep <= 3 frames in-flight in each decoder and <= 3 queued frames per lens
         // (~8-10 surfaces total) while keeping GOP network buffers in cheap CPU RAM.
         const isHighRes = clipInfo.videoWidth >= 3000;
-        this.maxInFlight = isHighRes ? 4 : 6;
-        this.maxQueueDepth = isHighRes ? 3 : 8;
-        this.hardQueueCap = isHighRes ? 5 : 14;
+        this.maxInFlight = isHighRes ? 3 : 6;
+        this.maxQueueDepth = isHighRes ? 2 : 8;
+        this.hardQueueCap = isHighRes ? 4 : 14;
 
         const fps = clipInfo.nominalFps || 30;
         this.networkBatchFrames = isHighRes
@@ -205,7 +205,7 @@ export class OsvDecoderPipeline {
         if (this._activeChunk && this._activeChunk.endIdx > cursor) {
             cursor = this._activeChunk.endIdx;
         }
-        const targetChunks = 6;
+        const targetChunks = 4;
         for (let look = 0; look < targetChunks && cursor < total; look++) {
             if ((this.source.inFlightCount || 0) >= 2) break;
             const nb = Math.min(this.networkBatchFrames, total - cursor);
@@ -461,7 +461,13 @@ export class OsvDecoderPipeline {
 
         await probeAccel('prefer-hardware');
         await probeAccel('no-preference');
-        await probeAccel('prefer-software');
+        // Do NOT add 'prefer-software' for HEVC: Chromium Linux reports isConfigSupported
+        // inconsistently and then throws OperationError: Unsupported configuration on configure()!
+        const isHevc = (this.clipInfo.video0Codec || '').startsWith('hvc') ||
+            (this.clipInfo.video0Codec || '').startsWith('hev');
+        if (!isHevc) {
+            await probeAccel('prefer-software');
+        }
 
         if (tiers.length === 0) return false;
         this._configTiers = tiers;
@@ -642,12 +648,16 @@ export class OsvDecoderPipeline {
         }
         this._recovering = true;
         const startEpoch = this._seekEpoch;
-        // If dec1 keeps failing while dual mode is active, drop to 1xHW Mux 360 mode immediately!
-        if (!this.singleMux && this.isDual && detail.startsWith('dec1') &&
+        // If a tier reported Unsupported configuration, immediately wrap back to tier 0 (hardware)
+        if (/Unsupported configuration|NotSupportedError/i.test(detail)) {
+            this._applyConfigTier(0);
+            if (!this.singleMux) this.cb.onTierChanged?.(this.hwAccelLabel);
+        } else if (!this.singleMux && this.isDual && detail.startsWith('dec1') &&
             typeof createImageBitmap === 'function') {
+            // If dec1 fails while dual mode is active, drop to 1xHW Mux 360 mode immediately!
             this._enableSingleMuxMode();
         } else if (this._recoveryCount >= 2 && this._tierIdx + 1 < this._configTiers.length) {
-            // On repeated failures, step down acceleration tier (prefer-hardware -> no-preference -> prefer-software)
+            // Step down acceleration tier (prefer-hardware -> no-preference)
             this._applyConfigTier(this._tierIdx + 1);
             if (!this.singleMux) this.cb.onTierChanged?.(this.hwAccelLabel);
         }
@@ -657,7 +667,7 @@ export class OsvDecoderPipeline {
             const wasPlaying = this.playing;
             this._closeDecoders();
             // Cooldown so the OS GPU/VA-API driver releases DMA-BUF surfaces
-            await new Promise((r) => setTimeout(r, 250 * this._recoveryCount));
+            await new Promise((r) => setTimeout(r, 300 * this._recoveryCount));
             if (this._disposed || startEpoch !== this._seekEpoch) return;
             await this.seek(resumeUs, wasPlaying);
             this.cb.onStatus?.(null);
@@ -669,15 +679,26 @@ export class OsvDecoderPipeline {
     }
 
     /**
-     * Called by the renderer if WebGPU device.lost / WebGL contextlost restored GPU context.
+     * Called by the renderer if WebGPU device.lost / WebGL contextlost restored GPU context
+     * (e.g., after Chromium automatically respawned its GPU process).
      */
     async onGpuContextRestored() {
         if (this._disposed || this.mode !== 'webcodecs') return;
-        // Close stale VideoFrames tied to the old GPU device and re-decode from current timestamp
+        // Close stale VideoFrames tied to the old GPU process and reset cleanly to Tier 0 HW!
         this.releaseActiveFrames();
+        this._closeDecoders();
         this._hasDeliveredFrame = false;
         this.activePtsUs = -1;
         this._recoveryCount = 0;
+        this._lastDecoderError = '';
+        this.singleMux = false;
+        if (this._configTiers.length > 0) {
+            this._applyConfigTier(0);
+            this.cb.onTierChanged?.(this.hwAccelLabel);
+        }
+        // Brief pause so newly spawned GPU/VA-API process finishes initializing
+        await new Promise((r) => setTimeout(r, 350));
+        if (this._disposed) return;
         await this.seek(this.currentTimeUs, this.playing);
         this.cb.onStatus?.(null);
     }

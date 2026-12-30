@@ -59,6 +59,7 @@ export class OsvGpuRenderer {
         this._bothLensesUploaded = false;
         this._hasValidGlFrame = false;
         this._glListenersBound = false;
+        this._glUploadSync = null;
     }
 
     /**
@@ -137,6 +138,7 @@ export class OsvGpuRenderer {
         this.sampler = null;
         if (this.gl) {
             try {
+                if (this._glUploadSync) this.gl.deleteSync(this._glUploadSync);
                 this.gl.deleteTexture(this.glTex0);
                 this.gl.deleteTexture(this.glTex1);
                 this.gl.deleteVertexArray(this.glVao);
@@ -144,6 +146,7 @@ export class OsvGpuRenderer {
             } catch {}
             this.gl = null;
         }
+        this._glUploadSync = null;
         this.glTex0 = null;
         this.glTex1 = null;
         this._glTex0W = 0;
@@ -374,12 +377,14 @@ export class OsvGpuRenderer {
         this._lastWasDual = false;
         this._bothLensesUploaded = false;
         this._hasValidGlFrame = false;
+        this._glUploadSync = null;
 
         if (!this._glListenersBound) {
             this._glListenersBound = true;
             this.canvas.addEventListener('webglcontextlost', (e) => {
                 e.preventDefault();
                 this._hasValidGlFrame = false;
+                this._glUploadSync = null;
                 this.cb.onContextLost?.();
             });
             this.canvas.addEventListener('webglcontextrestored', async () => {
@@ -557,30 +562,45 @@ export class OsvGpuRenderer {
         let uploadedFresh = false;
 
         if (frame0) {
-            try {
-                const hasDual = Boolean(frame1 && frame1 !== frame0);
-                // Always upload both eyes on first frame or when paused/dragging; during
-                // smooth playback skip uploading an off-screen 3840x3840 hemisphere.
-                const canCull = hasDual && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
-                const vis = canCull ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
+            // Non-blocking 1-frame GPU fence pacing: prevents Mesa/Intel GEM BO pile-up
+            // when uploading 59 MiB 3840x3840 textures at 60fps without stalling the CPU.
+            let gpuReadyForUpload = true;
+            if (this._glUploadSync) {
+                const status = gl.getSyncParameter(this._glUploadSync, gl.SYNC_STATUS);
+                if (status === gl.SIGNALED) {
+                    gl.deleteSync(this._glUploadSync);
+                    this._glUploadSync = null;
+                } else if (this._hasValidGlFrame) {
+                    gpuReadyForUpload = false;
+                }
+            }
 
-                if (vis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
-                    this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0);
-                    this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
+            if (gpuReadyForUpload) {
+                try {
+                    const hasDual = Boolean(frame1 && frame1 !== frame0);
+                    // Always upload both eyes on first frame or when paused/dragging; during
+                    // smooth playback skip uploading an off-screen 3840x3840 hemisphere.
+                    const canCull = hasDual && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
+                    const vis = canCull ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
+
+                    if (vis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
+                        this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0);
+                        this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
+                    }
+                    if (hasDual && vis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
+                        this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1);
+                        this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
+                    }
+                    if (!hasDual || (vis.v0 && vis.v1)) {
+                        this._bothLensesUploaded = true;
+                    }
+                    uploadedFresh = !isVideoEl(frame0);
+                    this._lastWasDual = hasDual;
+                    this._hasValidGlFrame = true;
+                } catch {
+                    // Keep previously uploaded GPU textures intact
+                    uploadedFresh = false;
                 }
-                if (hasDual && vis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
-                    this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1);
-                    this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
-                }
-                if (!hasDual || (vis.v0 && vis.v1)) {
-                    this._bothLensesUploaded = true;
-                }
-                uploadedFresh = !isVideoEl(frame0);
-                this._lastWasDual = hasDual;
-                this._hasValidGlFrame = true;
-            } catch {
-                // Keep previously uploaded GPU textures intact
-                uploadedFresh = false;
             }
         }
 
@@ -599,6 +619,10 @@ export class OsvGpuRenderer {
 
         gl.uniform4fv(this.uParamsLoc, uniformFloats);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (uploadedFresh && !this._glUploadSync && typeof gl.fenceSync === 'function') {
+            this._glUploadSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.flush();
+        }
         return uploadedFresh;
     }
 
