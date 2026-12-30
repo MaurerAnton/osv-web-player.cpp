@@ -212,7 +212,8 @@ export class OsvPlayerElement extends HTMLElement {
                     <div class="osv-error-title">Playback Notice</div>
                     <div class="osv-error-msg"></div>
                     <div class="osv-error-actions">
-                        <button type="button" class="osv-btn osv-btn-accent" data-action="open-file">Open Local .OSV</button>
+                        <button type="button" class="osv-btn osv-btn-accent" data-action="retry">Retry Stream</button>
+                        <button type="button" class="osv-btn" data-action="open-file">Open Local .OSV</button>
                         <button type="button" class="osv-btn" data-action="try-lrf" hidden>Switch to .LRF Proxy</button>
                     </div>
                 </div>
@@ -401,15 +402,15 @@ export class OsvPlayerElement extends HTMLElement {
         this.$diagGrid = this.querySelector('[data-el="diag-grid"]');
     }
 
-    _bindEvents() {
-        this.$canvas.addEventListener('pointerdown', (e) => {
-            this.$canvas.setPointerCapture(e.pointerId);
+    _bindCanvasEvents(canvas) {
+        canvas.addEventListener('pointerdown', (e) => {
+            canvas.setPointerCapture(e.pointerId);
             this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             if (this._activePointers.size === 1) {
                 this._dragging = true;
                 this._lastPtrX = e.clientX;
                 this._lastPtrY = e.clientY;
-                this.$canvas.classList.add('is-dragging');
+                canvas.classList.add('is-dragging');
             } else if (this._activePointers.size === 2) {
                 this._dragging = false;
                 const pts = [...this._activePointers.values()];
@@ -418,7 +419,7 @@ export class OsvPlayerElement extends HTMLElement {
             this.$stage.focus({ preventScroll: true });
         });
 
-        this.$canvas.addEventListener('pointermove', (e) => {
+        canvas.addEventListener('pointermove', (e) => {
             if (!this._activePointers.has(e.pointerId)) return;
             this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             if (this._activePointers.size === 2 && this.engine) {
@@ -435,7 +436,7 @@ export class OsvPlayerElement extends HTMLElement {
             const dy = e.clientY - this._lastPtrY;
             this._lastPtrX = e.clientX;
             this._lastPtrY = e.clientY;
-            this.engine.pointerDrag(dx, dy, this.$canvas.clientWidth || 1280, this.$canvas.clientHeight || 720);
+            this.engine.pointerDrag(dx, dy, canvas.clientWidth || 1280, canvas.clientHeight || 720);
         });
 
         const endPointer = (e) => {
@@ -443,25 +444,29 @@ export class OsvPlayerElement extends HTMLElement {
             if (this._activePointers.size < 2) this._pinchDist = 0;
             if (this._dragging && this._activePointers.size === 0) {
                 this._dragging = false;
-                this.$canvas.classList.remove('is-dragging');
+                canvas.classList.remove('is-dragging');
                 this.engine?.pointerUp();
             }
         };
-        this.$canvas.addEventListener('pointerup', endPointer);
-        this.$canvas.addEventListener('pointercancel', endPointer);
+        canvas.addEventListener('pointerup', endPointer);
+        canvas.addEventListener('pointercancel', endPointer);
 
-        this.$canvas.addEventListener('wheel', (e) => {
+        canvas.addEventListener('wheel', (e) => {
             if (!this.engine) return;
             e.preventDefault();
             this.engine.zoomDelta(e.deltaY * 0.06);
         }, { passive: false });
 
-        this.$canvas.addEventListener('dblclick', () => {
+        canvas.addEventListener('dblclick', () => {
             if (this.engine) {
                 this.engine.setCameraAngles(0, 0, 0);
                 this.setPreset('wide');
             }
         });
+    }
+
+    _bindEvents() {
+        this._bindCanvasEvents(this.$canvas);
 
         this.$stage.addEventListener('dragover', (e) => {
             e.preventDefault();
@@ -520,6 +525,9 @@ export class OsvPlayerElement extends HTMLElement {
                 case 'toggle-quality':
                 case 'try-lrf':
                     this._toggleOsvLrfSource();
+                    break;
+                case 'retry':
+                    this._retryPlayback();
                     break;
             }
         });
@@ -721,9 +729,27 @@ export class OsvPlayerElement extends HTMLElement {
     async _ensureRenderer() {
         if (this.renderer) return;
         const { shaderBase } = this._resolveAssetUrls();
-        this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase);
+        this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase, {
+            onContextLost: () => {
+                this._setStatus('Recovering GPU context...');
+            },
+            onContextRestored: () => {
+                if (this.renderer.canvas !== this.$canvas) {
+                    this.$canvas = this.renderer.canvas;
+                    this._activePointers.clear();
+                    this._dragging = false;
+                    this._bindCanvasEvents(this.$canvas);
+                }
+                this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder?.hwAccelLabel || ''}`;
+                this.decoder?.onGpuContextRestored?.();
+            },
+        });
         const preferHdr = (this.getAttribute('hdr') || 'auto') !== 'sdr';
         await this.renderer.init(preferHdr);
+        if (this.renderer.canvas !== this.$canvas) {
+            this.$canvas = this.renderer.canvas;
+            this._bindCanvasEvents(this.$canvas);
+        }
         this.$gpuBadge.textContent = this.renderer.backendLabel;
 
         const hdrAttr = this.getAttribute('hdr') || 'auto';
@@ -818,6 +844,7 @@ export class OsvPlayerElement extends HTMLElement {
 
         const decoder = new OsvDecoderPipeline(engine, source, clipInfo, {
             onError: (err) => this._showError(err),
+            onStatus: (msg) => (msg ? this._setStatus(msg) : this._hideStatus()),
             onEnded: isPlaylistClip ? () => this._handleClipEnded() : null,
         });
         decoder.loop = isPlaylistClip ? false : this._userState.loop;
@@ -1051,6 +1078,29 @@ export class OsvPlayerElement extends HTMLElement {
         }
     }
 
+    async _retryPlayback() {
+        this.$error.hidden = true;
+        if (this.decoder) {
+            this.decoder._recoveryCount = 0;
+            this._setStatus('Resuming stream...');
+            try {
+                await this.decoder.seek(this.decoder.currentTimeUs, true);
+                this._hideStatus();
+                this._syncPlayButton();
+                return;
+            } catch {
+                // Fall through to full source reload
+            }
+        }
+        const hfDataset = this.getAttribute('hf-dataset');
+        const src = this.getAttribute('src');
+        if (hfDataset) {
+            this.loadHfDataset(hfDataset, this.getAttribute('hf-branch') || 'main').catch((e) => this._showError(e));
+        } else if (src) {
+            this.loadUrl(src).catch((e) => this._showError(e));
+        }
+    }
+
     async _toggleOsvLrfSource() {
         const osvUrl = this.getAttribute('src');
         const lrfUrl = this.getAttribute('lrf');
@@ -1140,6 +1190,7 @@ export class OsvPlayerElement extends HTMLElement {
 
     _showError(err) {
         this._hideStatus();
+        this._syncPlayButton();
         this.$errorMsg.textContent = err?.message || String(err);
         this.$error.hidden = false;
     }
@@ -1155,28 +1206,30 @@ export class OsvPlayerElement extends HTMLElement {
             const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - this._lastRafMs) * 0.001));
             this._lastRafMs = nowMs;
 
-            const { width, height } = this.renderer.resizeToDisplaySize();
-            const pair = this.decoder.acquireFramePair();
+            try {
+                const { width, height } = this.renderer.resizeToDisplaySize();
+                const pair = this.decoder.acquireFramePair();
 
-            // Pre-warm the next chronological clip before reaching the boundary
-            this._maybePrewarmNextClip();
+                // Pre-warm the next chronological clip before reaching the boundary
+                this._maybePrewarmNextClip();
 
-            const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
-            if (pair.frame0) {
+                const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
                 this.renderer.render(uniforms, pair.frame0, pair.frame1);
-            }
 
-            this._fpsAcc += dtSec;
-            this._fpsFrames++;
-            if (this._fpsAcc >= 0.5) {
-                this._measuredFps = this._fpsFrames / this._fpsAcc;
-                this._fpsAcc = 0;
-                this._fpsFrames = 0;
-            }
+                this._fpsAcc += dtSec;
+                this._fpsFrames++;
+                if (this._fpsAcc >= 0.5) {
+                    this._measuredFps = this._fpsFrames / this._fpsAcc;
+                    this._fpsAcc = 0;
+                    this._fpsFrames = 0;
+                }
 
-            if (++hudTick >= 5) {
-                hudTick = 0;
-                this._updateHud(pair.timeUs);
+                if (++hudTick >= 5) {
+                    hudTick = 0;
+                    this._updateHud(pair.timeUs);
+                }
+            } catch (err) {
+                console.warn('[osv-player] Render tick warning:', err);
             }
         };
         this._rafId = requestAnimationFrame(tick);
@@ -1199,8 +1252,9 @@ export class OsvPlayerElement extends HTMLElement {
 
         const cam = this.engine.getCameraInfo();
         if (cam) {
+            const bufTag = this.decoder.isBuffering ? ' · Buffering...' : '';
             this.$telemetry.textContent =
-                `YAW ${cam.yawDeg.toFixed(0)}° · PITCH ${cam.pitchDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}° · ${this._measuredFps.toFixed(0)} fps`;
+                `YAW ${cam.yawDeg.toFixed(0)}° · PITCH ${cam.pitchDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}° · ${this._measuredFps.toFixed(0)} fps${bufTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const totalReqs = this.timeline

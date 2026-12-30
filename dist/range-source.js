@@ -16,7 +16,7 @@ export class HttpRangeSource {
         this._directUrl = null; // Cached redirected signed CDN URL (e.g. us.aws.cdn.hf.co)
         this.size = Number(cfg.knownSize || 0);
         this.supportsRanges = this.size > 0;
-        this.maxCacheBytes = cfg.maxCacheBytes || 256 * 1024 * 1024;
+        this.maxCacheBytes = cfg.maxCacheBytes || 128 * 1024 * 1024;
         this.cachedBytes = 0;
         /** @type {Map<string, {offset: number, length: number, data: Uint8Array}>} */
         this.cache = new Map();
@@ -123,8 +123,15 @@ export class HttpRangeSource {
 
         const key = `${clampedOff}:${clampedLen}`;
         if (this._inFlight.has(key)) {
-            const shared = await this._inFlight.get(key);
-            return shared.byteLength > clampedLen ? shared.subarray(0, clampedLen) : shared;
+            try {
+                const shared = await this._inFlight.get(key);
+                if (shared && shared.byteLength >= clampedLen) {
+                    return shared.byteLength > clampedLen ? shared.subarray(0, clampedLen) : shared;
+                }
+            } catch (err) {
+                if (signal?.aborted || err?.name === 'AbortError') throw err;
+                // Shared prefetch failed transiently; fall through to fresh fetch
+            }
         }
 
         const promise = this._fetchRangeInternal(clampedOff, clampedLen, signal);
@@ -133,7 +140,9 @@ export class HttpRangeSource {
             const data = await promise;
             return data.byteLength > clampedLen ? data.subarray(0, clampedLen) : data;
         } finally {
-            this._inFlight.delete(key);
+            if (this._inFlight.get(key) === promise) {
+                this._inFlight.delete(key);
+            }
         }
     }
 
@@ -147,52 +156,96 @@ export class HttpRangeSource {
         if (this._lookupCache(clampedOff, clampedLen)) return;
         const key = `${clampedOff}:${clampedLen}`;
         if (this._inFlight.has(key)) return;
-        const p = this._fetchRangeInternal(clampedOff, clampedLen, undefined).catch(() => new Uint8Array(0));
+        const p = this._fetchRangeInternal(clampedOff, clampedLen, undefined);
         this._inFlight.set(key, p);
-        p.finally(() => this._inFlight.delete(key));
+        p.catch(() => {}).finally(() => {
+            if (this._inFlight.get(key) === p) {
+                this._inFlight.delete(key);
+            }
+        });
     }
 
     async _fetchRangeInternal(offset, length, signal) {
         const endInclusive = offset + length - 1;
-        const targetUrl = this._directUrl || this.url;
+        const maxAttempts = 3;
+        let lastErr = null;
 
-        let resp = await fetch(targetUrl, {
-            headers: { Range: `bytes=${offset}-${endInclusive}` },
-            mode: 'cors',
-            credentials: 'omit',
-            signal,
-        });
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (signal?.aborted) {
+                const abortErr = new Error('Range read aborted');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+            }
 
-        // If a cached signed CDN URL expired (401/403/404), re-resolve via primary URL once
-        if (this._directUrl && (resp.status === 401 || resp.status === 403 || resp.status === 404)) {
-            this._directUrl = null;
-            resp = await fetch(this.url, {
-                headers: { Range: `bytes=${offset}-${endInclusive}` },
-                mode: 'cors',
-                credentials: 'omit',
-                signal,
-            });
+            // Combine caller abort signal with a 25s per-attempt stall guard
+            const timeoutCtrl = new AbortController();
+            const onCallerAbort = () => timeoutCtrl.abort();
+            if (signal) signal.addEventListener('abort', onCallerAbort, { once: true });
+            const timer = setTimeout(() => timeoutCtrl.abort(), 25000);
+
+            try {
+                const targetUrl = (attempt === 0 && this._directUrl) ? this._directUrl : this.url;
+                let resp = await fetch(targetUrl, {
+                    headers: { Range: `bytes=${offset}-${endInclusive}` },
+                    mode: 'cors',
+                    credentials: 'omit',
+                    signal: timeoutCtrl.signal,
+                });
+
+                // If a cached signed CDN URL expired (401/403/404), re-resolve via primary URL immediately
+                if (this._directUrl && targetUrl === this._directUrl &&
+                    (resp.status === 401 || resp.status === 403 || resp.status === 404)) {
+                    this._directUrl = null;
+                    resp = await fetch(this.url, {
+                        headers: { Range: `bytes=${offset}-${endInclusive}` },
+                        mode: 'cors',
+                        credentials: 'omit',
+                        signal: timeoutCtrl.signal,
+                    });
+                }
+
+                if (resp.status !== 206 && resp.status !== 200) {
+                    throw new Error(`HTTP ${resp.status} fetching bytes=${offset}-${endInclusive}`);
+                }
+
+                if (resp.url && resp.url !== this.url && !this._directUrl) {
+                    this._directUrl = resp.url;
+                }
+
+                const buf = new Uint8Array(await resp.arrayBuffer());
+                this.totalRequests++;
+                this.totalBytesFetched += buf.byteLength;
+
+                if (resp.status === 200 && buf.byteLength === this.size) {
+                    this._fullFallback = buf;
+                    return buf.subarray(offset, offset + length);
+                }
+
+                if (buf.byteLength < length) {
+                    throw new Error(`Truncated HTTP 206 response (${buf.byteLength}/${length} bytes)`);
+                }
+
+                this._putCache(offset, buf);
+                return buf;
+            } catch (err) {
+                lastErr = err;
+                if (signal?.aborted) {
+                    const abortErr = new Error('Range read aborted');
+                    abortErr.name = 'AbortError';
+                    throw abortErr;
+                }
+                // Clear cached signed CDN URL on failure so retry re-resolves cleanly
+                this._directUrl = null;
+                if (attempt + 1 < maxAttempts) {
+                    await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+                }
+            } finally {
+                clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', onCallerAbort);
+            }
         }
 
-        if (resp.status !== 206 && resp.status !== 200) {
-            throw new Error(`HTTP ${resp.status} fetching bytes=${offset}-${endInclusive}`);
-        }
-
-        if (resp.url && resp.url !== this.url && !this._directUrl) {
-            this._directUrl = resp.url;
-        }
-
-        const buf = new Uint8Array(await resp.arrayBuffer());
-        this.totalRequests++;
-        this.totalBytesFetched += buf.byteLength;
-
-        if (resp.status === 200 && buf.byteLength === this.size) {
-            this._fullFallback = buf;
-            return buf.subarray(offset, offset + length);
-        }
-
-        this._putCache(offset, buf);
-        return buf;
+        throw lastErr || new Error(`Failed fetching bytes=${offset}-${endInclusive}`);
     }
 
     _putCache(offset, data) {

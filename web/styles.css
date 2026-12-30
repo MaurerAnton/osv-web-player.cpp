@@ -87,10 +87,8 @@ osv-player.osv-player-host {
     letter-spacing: 0.03em;
     padding: 5px 10px;
     border-radius: 999px;
-    background: var(--osv-surface);
+    background: rgba(11, 15, 22, 0.86);
     border: 1px solid var(--osv-border);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
     color: var(--osv-text);
 }
 
@@ -118,9 +116,8 @@ osv-player.osv-player-host {
     font-size: 11px;
     padding: 5px 10px;
     border-radius: 999px;
-    background: var(--osv-surface);
+    background: rgba(11, 15, 22, 0.86);
     border: 1px solid var(--osv-border);
-    backdrop-filter: blur(12px);
     color: var(--osv-muted);
 }
 
@@ -129,12 +126,11 @@ osv-player.osv-player-host {
     font-size: 12px;
     font-weight: 600;
     color: var(--osv-text);
-    background: var(--osv-surface);
+    background: rgba(11, 15, 22, 0.86);
     border: 1px solid var(--osv-border);
     border-radius: 8px;
     padding: 6px 11px;
     cursor: pointer;
-    backdrop-filter: blur(12px);
     transition: background 0.15s, border-color 0.15s;
 }
 
@@ -161,10 +157,8 @@ osv-player.osv-player-host {
     bottom: 12px;
     padding: 10px 14px;
     border-radius: 14px;
-    background: var(--osv-surface);
+    background: rgba(11, 15, 22, 0.88);
     border: 1px solid var(--osv-border);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
     z-index: 10;
     display: flex;
     flex-direction: column;
@@ -318,11 +312,9 @@ osv-player.osv-player-host {
     bottom: 108px;
     width: 310px;
     max-width: calc(100% - 24px);
-    background: var(--osv-surface-strong);
+    background: rgba(11, 15, 22, 0.94);
     border: 1px solid var(--osv-border);
     border-radius: 14px;
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
     z-index: 20;
     display: flex;
     flex-direction: column;
@@ -463,9 +455,8 @@ osv-player.osv-player-host {
     transform: translate(-50%, -50%);
     padding: 12px 18px;
     border-radius: 999px;
-    background: var(--osv-surface-strong);
+    background: rgba(11, 15, 22, 0.94);
     border: 1px solid var(--osv-border);
-    backdrop-filter: blur(16px);
     display: flex;
     align-items: center;
     gap: 10px;
@@ -500,9 +491,8 @@ osv-player.osv-player-host {
     max-width: 440px;
     padding: 20px 22px;
     border-radius: 14px;
-    background: var(--osv-surface-strong);
+    background: rgba(11, 15, 22, 0.95);
     border: 1px solid rgba(251, 146, 60, 0.5);
-    backdrop-filter: blur(18px);
     z-index: 30;
     text-align: center;
 }
@@ -529,8 +519,7 @@ osv-player.osv-player-host {
 .osv-drop-overlay {
     position: absolute;
     inset: 0;
-    background: rgba(5, 10, 18, 0.78);
-    backdrop-filter: blur(8px);
+    background: rgba(5, 10, 18, 0.88);
     z-index: 40;
     display: flex;
     align-items: center;
