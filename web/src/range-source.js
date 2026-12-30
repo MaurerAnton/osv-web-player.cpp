@@ -29,6 +29,40 @@ export class HttpRangeSource {
         this.totalBytesFetched = 0;
         this._fullFallback = null;
         this._prefetchAbort = new AbortController();
+        this._bwSamples = []; // [{ tMs, bytes }] rolling 5s throughput window
+        this.throughputMbps = 0;
+        this.onPrefetchDone = null;
+    }
+
+    _recordBytes(bytes) {
+        if (bytes <= 0) return;
+        const now = performance.now();
+        this._bwSamples.push({ t: now, b: bytes });
+        const cutoff = now - 5000;
+        while (this._bwSamples.length > 0 && this._bwSamples[0].t < cutoff) {
+            this._bwSamples.shift();
+        }
+        let sum = 0;
+        for (let i = 0; i < this._bwSamples.length; i++) sum += this._bwSamples[i].b;
+        const spanSec = Math.max(0.5, (now - (this._bwSamples[0]?.t ?? now)) * 0.001);
+        this.throughputMbps = (sum * 8) / (spanSec * 1e6);
+    }
+
+    getThroughputMbps() {
+        const now = performance.now();
+        const cutoff = now - 5000;
+        while (this._bwSamples.length > 0 && this._bwSamples[0].t < cutoff) {
+            this._bwSamples.shift();
+        }
+        if (this._bwSamples.length === 0) {
+            this.throughputMbps = 0;
+            return 0;
+        }
+        let sum = 0;
+        for (let i = 0; i < this._bwSamples.length; i++) sum += this._bwSamples[i].b;
+        const spanSec = Math.max(0.5, (now - this._bwSamples[0].t) * 0.001);
+        this.throughputMbps = (sum * 8) / (spanSec * 1e6);
+        return this.throughputMbps;
     }
 
     async open() {
@@ -43,6 +77,7 @@ export class HttpRangeSource {
                 method: 'HEAD',
                 mode: 'cors',
                 credentials: 'omit',
+                cache: 'no-store',
             });
             if (head.ok) {
                 const len = Number(head.headers.get('content-length') || head.headers.get('x-linked-size') || 0);
@@ -64,6 +99,7 @@ export class HttpRangeSource {
                 headers: { Range: 'bytes=0-0' },
                 mode: 'cors',
                 credentials: 'omit',
+                cache: 'no-store',
             });
             if (resp.status === 206) {
                 const cr = resp.headers.get('content-range') || '';
@@ -188,6 +224,9 @@ export class HttpRangeSource {
             if (this._inFlight.get(key) === p) {
                 this._inFlight.delete(key);
             }
+            if (typeof this.onPrefetchDone === 'function') {
+                try { this.onPrefetchDone(); } catch {}
+            }
         });
     }
 
@@ -203,15 +242,24 @@ export class HttpRangeSource {
                 throw abortErr;
             }
 
-            // Combine caller abort signal with fast stall detection:
-            // 8s max for response headers, then 4s max zero-byte inactivity during body read
+            // Combine caller abort signal with stall detection:
+            // 10s max for response headers, then 6s max zero-byte inactivity during body read.
+            // CRITICAL: always pass cache: 'no-store' so Chromium's HttpCache::ActiveEntry
+            // lock NEVER serializes concurrent HTTP 206 Range fetches to the same CDN URL!
             const timeoutCtrl = new AbortController();
-            const onCallerAbort = () => timeoutCtrl.abort();
+            let activeReader = null;
+            const abortNow = () => {
+                timeoutCtrl.abort();
+                if (activeReader) {
+                    try { activeReader.cancel().catch(() => {}); } catch {}
+                }
+            };
+            const onCallerAbort = () => abortNow();
             if (signal) signal.addEventListener('abort', onCallerAbort, { once: true });
-            let timer = setTimeout(() => timeoutCtrl.abort(), 8000);
+            let timer = setTimeout(abortNow, 10000);
             const resetStallTimer = (ms) => {
                 clearTimeout(timer);
-                timer = setTimeout(() => timeoutCtrl.abort(), ms);
+                timer = setTimeout(abortNow, ms);
             };
 
             try {
@@ -220,6 +268,7 @@ export class HttpRangeSource {
                     headers: { Range: `bytes=${offset}-${endInclusive}` },
                     mode: 'cors',
                     credentials: 'omit',
+                    cache: 'no-store',
                     signal: timeoutCtrl.signal,
                 });
 
@@ -227,11 +276,12 @@ export class HttpRangeSource {
                 if (this._directUrl && targetUrl === this._directUrl &&
                     (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 429)) {
                     this._directUrl = null;
-                    resetStallTimer(8000);
+                    resetStallTimer(10000);
                     resp = await fetch(this.url, {
                         headers: { Range: `bytes=${offset}-${endInclusive}` },
                         mode: 'cors',
                         credentials: 'omit',
+                        cache: 'no-store',
                         signal: timeoutCtrl.signal,
                     });
                 }
@@ -244,20 +294,22 @@ export class HttpRangeSource {
                     this._directUrl = resp.url;
                 }
 
-                // Stream response body with per-chunk 4s inactivity watchdog so a stalled
-                // HTTP/2 stream aborts and retries immediately instead of hanging 25s!
+                // Stream response body with per-chunk 6s inactivity watchdog so a stalled
+                // HTTP/2 stream aborts cleanly without dropping normal CDN jitter spikes.
                 let buf;
                 if (resp.body && typeof resp.body.getReader === 'function' && resp.status === 206) {
                     const reader = resp.body.getReader();
+                    activeReader = reader;
                     const out = new Uint8Array(length);
                     let filled = 0;
-                    resetStallTimer(4500);
+                    resetStallTimer(6000);
                     try {
                         while (true) {
                             const { done, value } = await reader.read();
                             if (done) break;
                             if (value && value.byteLength > 0) {
-                                resetStallTimer(4500);
+                                resetStallTimer(6000);
+                                this._recordBytes(value.byteLength);
                                 const take = Math.min(value.byteLength, length - filled);
                                 if (take > 0) {
                                     out.set(take === value.byteLength ? value : value.subarray(0, take), filled);
@@ -266,12 +318,14 @@ export class HttpRangeSource {
                             }
                         }
                     } finally {
+                        activeReader = null;
                         try { reader.releaseLock(); } catch {}
                     }
                     buf = filled === length ? out : out.subarray(0, filled);
                 } else {
                     resetStallTimer(15000);
                     buf = new Uint8Array(await resp.arrayBuffer());
+                    this._recordBytes(buf.byteLength);
                 }
 
                 this.totalRequests++;
@@ -369,6 +423,7 @@ export class FileByteSource {
     get inFlightCount() { return 0; }
     get cachedBytes() { return 0; }
     get maxCacheBytes() { return 0; }
+    getThroughputMbps() { return 0; }
     setMaxCacheBytes() {}
     clearCache() {}
 }

@@ -130,6 +130,11 @@ export class OsvPlayerElement extends HTMLElement {
         this._fpsAcc = 0;
         this._fpsFrames = 0;
         this._measuredFps = 0;
+        this._videoFpsFrames = 0;
+        this._measuredVideoFps = 0;
+        this._hasPosterSnapshot = false;
+        this._standbyCandidate = -1;
+        this._standbyCandidateSince = 0;
         this._activeSourceMode = 'osv'; // 'osv' | 'lrf' | 'local' | 'hf'
         this._dragging = false;
         this._lastPtrX = 0;
@@ -355,6 +360,14 @@ export class OsvPlayerElement extends HTMLElement {
                                     <option value="auto">Auto (Direct 8K)</option>
                                     <option value="direct">Direct 8K (3840px)</option>
                                     <option value="blit">Safe Blit (1536px)</option>
+                                </select>
+                            </label>
+                            <label class="osv-field-inline">
+                                <span>Video Rate</span>
+                                <select data-ctrl="video-fps">
+                                    <option value="auto">Auto (60→30 Smooth)</option>
+                                    <option value="60">60 fps (Full)</option>
+                                    <option value="30">30 fps (Smooth 8K)</option>
                                 </select>
                             </label>
                             <label class="osv-field-inline">
@@ -679,6 +692,11 @@ export class OsvPlayerElement extends HTMLElement {
                 this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder?.hwAccelLabel || ''}`;
             }
         });
+        bindCtrl('video-fps', (el) => {
+            if (this.renderer) {
+                this.renderer.setVideoFpsMode(el.value);
+            }
+        });
         bindCtrl('ram-buffer', (el) => {
             const mb = Number(el.value) || 512;
             this._userState.ramBufferMb = mb;
@@ -832,6 +850,12 @@ export class OsvPlayerElement extends HTMLElement {
                 this.renderer.setUploadMode(pUp);
                 const upSel = this.querySelector('[data-ctrl="upload-mode"]');
                 if (upSel) upSel.value = pUp;
+            }
+            const pVfps = sp.get('vfps');
+            if (pVfps === '30' || pVfps === '60' || pVfps === 'auto') {
+                this.renderer.setVideoFpsMode(pVfps);
+                const vfpsSel = this.querySelector('[data-ctrl="video-fps"]');
+                if (vfpsSel) vfpsSel.value = pVfps;
             }
         }
         const gpuSel = this.querySelector('[data-ctrl="gpu-backend"]');
@@ -1251,6 +1275,12 @@ export class OsvPlayerElement extends HTMLElement {
     pause() {
         this.decoder?.pause();
         this._syncPlayButton();
+        if (this.$posterCtx && this.$canvas && this.$canvas.width > 0) {
+            try {
+                this.$posterCtx.drawImage(this.$canvas, 0, 0, this.$poster.width, this.$poster.height);
+                this._hasPosterSnapshot = true;
+            } catch {}
+        }
     }
 
     togglePlay() {
@@ -1310,6 +1340,8 @@ export class OsvPlayerElement extends HTMLElement {
         this._lastRafMs = performance.now();
         this._fpsWindowStartMs = this._lastRafMs;
         this._fpsFrames = 0;
+        this._videoFpsFrames = 0;
+        this._hasPosterSnapshot = false;
         let hudTick = 0;
         let posterTick = 0;
 
@@ -1339,7 +1371,9 @@ export class OsvPlayerElement extends HTMLElement {
 
             try {
                 const { width, height } = this.renderer.resizeToDisplaySize();
-                const pair = this.decoder.acquireFramePair();
+                this.renderer.updateAdaptiveVideoFps(nowMs, this._measuredFps, this.decoder.playing);
+                const canUpload = this.renderer.canUploadNow(this.decoder.playing);
+                const pair = this.decoder.acquireFramePair(canUpload);
 
                 // Pre-warm the next chronological clip before reaching the boundary
                 this._maybePrewarmNextClip();
@@ -1351,36 +1385,57 @@ export class OsvPlayerElement extends HTMLElement {
                     forceBoth,
                     isDual: this.decoder.isDual,
                 });
-                if (uploaded && this.renderer.consumesVideoFrames) {
-                    const taken = this.decoder.takeActiveFrames();
-                    this.renderer.scheduleFrameRelease(taken);
+                if (uploaded) {
+                    this._videoFpsFrames++;
+                    if (this.renderer.consumesVideoFrames) {
+                        const taken = this.decoder.takeActiveFrames();
+                        this.renderer.scheduleFrameRelease(taken);
+                    }
                 }
 
-                // Drive off-screen eye standby on WebGL2 to cut Intel VA-API load in half
+                // Drive full 0fps off-screen eye standby on WebGL2 with 600ms entry hysteresis
+                // and instant wake-up whenever the user drags/rotates toward the other hemisphere.
                 if (this.renderer.backend === 'webgl2' && this.decoder.playing && !forceBoth) {
                     const vis = this.renderer.lastVisibleLenses;
-                    if (vis && vis.v0 && !vis.v1) this.decoder.setStandbyEye(1);
-                    else if (vis && !vis.v0 && vis.v1) this.decoder.setStandbyEye(0);
-                    else this.decoder.setStandbyEye(-1);
+                    const wantStandby = (vis && vis.v0 && !vis.v1) ? 1 : ((vis && !vis.v0 && vis.v1) ? 0 : -1);
+                    if (wantStandby < 0) {
+                        this._standbyCandidate = -1;
+                        this._standbyCandidateSince = 0;
+                        this.decoder.setStandbyEye(-1);
+                    } else if (wantStandby !== this._standbyCandidate) {
+                        this._standbyCandidate = wantStandby;
+                        this._standbyCandidateSince = nowMs;
+                    } else if ((nowMs - this._standbyCandidateSince) >= 600) {
+                        this.decoder.setStandbyEye(wantStandby);
+                    }
                 } else {
+                    this._standbyCandidate = -1;
+                    this._standbyCandidateSince = 0;
                     this.decoder.setStandbyEye(-1);
                 }
 
-                // Periodically snapshot a tiny 640x360 backup frame onto the 2D poster canvas
-                // in the same rAF turn so a GPU context loss NEVER flashes black!
-                if (this.$posterCtx && this.$canvas && this.$canvas.width > 0 && (++posterTick >= 75 || (uploaded && posterTick === 1))) {
-                    posterTick = 0;
-                    try {
-                        this.$posterCtx.drawImage(this.$canvas, 0, 0, this.$poster.width, this.$poster.height);
-                    } catch {}
+                // Capture a tiny 640x360 backup snapshot on the 2D poster canvas ONCE on first frame,
+                // and only rarely (~every 4s) on non-upload rAF ticks so it NEVER stalls texImage2D!
+                if (this.$posterCtx && this.$canvas && this.$canvas.width > 0) {
+                    const needFirst = !this._hasPosterSnapshot && uploaded;
+                    const needRefresh = !uploaded && ++posterTick >= 240;
+                    if (needFirst || needRefresh) {
+                        posterTick = 0;
+                        this._hasPosterSnapshot = true;
+                        try {
+                            this.$posterCtx.drawImage(this.$canvas, 0, 0, this.$poster.width, this.$poster.height);
+                        } catch {}
+                    }
                 }
 
                 this._fpsFrames++;
                 const fpsElapsed = nowMs - this._fpsWindowStartMs;
                 if (fpsElapsed >= 500) {
                     this._measuredFps = (this._fpsFrames * 1000) / fpsElapsed;
+                    this._measuredVideoFps = (this._videoFpsFrames * 1000) / fpsElapsed;
                     this._fpsWindowStartMs = nowMs;
                     this._fpsFrames = 0;
+                    this._videoFpsFrames = 0;
                 }
 
                 if (++hudTick >= 15) {
@@ -1428,11 +1483,18 @@ export class OsvPlayerElement extends HTMLElement {
                 ? (this.renderer.uploadMode === 'blit' ? 'GL2-Blit' : 'GL2')
                 : 'WGPU';
             const modeTag = dbg.singleMux ? ' · 1×HW' : (dbg.standbyEye >= 0 ? ' · 1-eye' : '');
-            const netTag = dbg.fetching ? '↓' : '';
+            const netTag = dbg.fetching
+                ? (dbg.netMbps >= 1 ? ` · ${dbg.netMbps.toFixed(0)}M↓` : '↓')
+                : '';
+            const fpsTag = (this.decoder.playing && this._measuredVideoFps > 0 &&
+                Math.abs(this._measuredFps - this._measuredVideoFps) >= 6)
+                ? `${this._measuredVideoFps.toFixed(0)}v/${this._measuredFps.toFixed(0)}r fps`
+                : `${this._measuredFps.toFixed(0)} fps`;
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${gpuTag}${modeTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${gpuTag}${modeTag} · ${fpsTag} · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
+                const gpuDbg = this.renderer?.getDebugGpuState?.() || { avgSyncMs: 0, pendingSyncs: 0, effectiveVideoFps: 60 };
                 const totalReqs = this.timeline
                     ? [...this._sourceCache.values()].reduce((a, s) => a + s.totalRequests, 0)
                     : this.source.totalRequests;
@@ -1445,13 +1507,15 @@ export class OsvPlayerElement extends HTMLElement {
                 this.$diagGrid.innerHTML = `
                     <div><span>Build Commit</span><b>${this.buildRev}</b></div>
                     <div><span>Renderer</span><b>${this.renderer?.backendLabel || '-'}</b></div>
+                    <div><span>Video / Render</span><b>${this._measuredVideoFps.toFixed(0)} / ${this._measuredFps.toFixed(0)} fps (target ${gpuDbg.effectiveVideoFps})</b></div>
+                    <div><span>GPU Sync</span><b>${gpuDbg.avgSyncMs.toFixed(1)} ms (${gpuDbg.pendingSyncs} in-flight)</b></div>
                     <div><span>Codec</span><b>${info.video0Codec || '-'}</b></div>
                     <div><span>Queues</span><b>out ${dbg.q0}/${dbg.q1} · hw ${dbg.d0}/${dbg.d1}</b></div>
                     ${dbg.lastErr ? `<div><span>Last Error</span><b>${dbg.lastErr}</b></div>` : ''}
                     <div><span>Audio</span><b>${info.audioCodec || 'None'} (${info.audioSampleRate || 0} Hz)</b></div>
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>
-                    <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}</b></div>
+                    <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}${dbg.netMbps >= 1 ? ` · ${dbg.netMbps.toFixed(0)} Mbps` : ''}</b></div>
                     <div><span>RAM Cache</span><b>${formatBytes(this.source?.cachedBytes || 0)} / ${formatBytes(this.source?.maxCacheBytes || 0)}</b></div>
                     ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}</b></div>` : ''}
                     ${this.timeline ? `<div><span>Next Clip Buffer</span><b>${prewarmStr}</b></div>` : ''}

@@ -65,8 +65,8 @@ export class OsvDecoderPipeline {
         // (~8-10 surfaces total) while keeping GOP network buffers in cheap CPU RAM.
         const isHighRes = clipInfo.videoWidth >= 3000;
         this.maxInFlight = isHighRes ? 3 : 6;
-        this.maxQueueDepth = isHighRes ? 2 : 8;
-        this.hardQueueCap = isHighRes ? 4 : 14;
+        this.maxQueueDepth = isHighRes ? 3 : 8;
+        this.hardQueueCap = isHighRes ? 6 : 14;
 
         const fps = clipInfo.nominalFps || 30;
         this.networkBatchFrames = isHighRes
@@ -102,6 +102,8 @@ export class OsvDecoderPipeline {
         this._loopSeeking = false;
         this._needsKey0 = true;
         this._needsKey1 = true;
+        this._lastFedIdx0 = -1;
+        this._lastFedIdx1 = -1;
         this._flushed = false;
 
         // Self-healing watchdog & progressive fallback state
@@ -146,6 +148,16 @@ export class OsvDecoderPipeline {
         // Stats
         this.decodedFrames = 0;
         this.droppedFrames = 0;
+
+        // Continuously chain RAM prefetch completions independent of rAF framerate
+        this._onPrefetchDone = () => {
+            if (!this._disposed && !this._gpuContextLost && !this._inInit) {
+                this._pumpNetworkPrefetch();
+            }
+        };
+        if (this.source && 'onPrefetchDone' in this.source) {
+            this.source.onPrefetchDone = this._onPrefetchDone;
+        }
     }
 
     isFirstFrameReady() {
@@ -175,8 +187,9 @@ export class OsvDecoderPipeline {
     }
 
     /**
-     * Put a completely off-screen fisheye hemisphere into keyframe-only standby (2fps
-     * instead of 60fps), cutting Intel VA-API decode load nearly in half during playback.
+     * Put a completely off-screen fisheye hemisphere into 0fps standby (skipping even
+     * keyframes while off-screen), eliminating dual VA-API 0.5s IDR spikes completely.
+     * Waking back up cleanly latches onto the next IDR (<= 0.5s) with zero artifacts.
      * @param {-1 | 0 | 1} eye
      */
     setStandbyEye(eye) {
@@ -184,7 +197,18 @@ export class OsvDecoderPipeline {
             this._standbyEye = -1;
             return;
         }
-        this._standbyEye = (eye === 0 || eye === 1) ? eye : -1;
+        const next = (eye === 0 || eye === 1) ? eye : -1;
+        if (next === this._standbyEye) return;
+        this._standbyEye = next;
+        if (next === 0) {
+            while (this.queue0.length) this.queue0.shift().close();
+            this._needsKey0 = true;
+            this._lastFedIdx0 = -1;
+        } else if (next === 1) {
+            while (this.queue1.length) this.queue1.shift().close();
+            this._needsKey1 = true;
+            this._lastFedIdx1 = -1;
+        }
     }
 
     _frameTs(f) {
@@ -233,7 +257,7 @@ export class OsvDecoderPipeline {
             cursor = this._activeChunk.endIdx;
         }
         const maxCache = this.source.maxCacheBytes || (512 * 1024 * 1024);
-        const budgetBytes = Math.floor(maxCache * 0.78);
+        const budgetBytes = Math.floor(maxCache * 0.72);
         let plannedBytes = 0;
         const maxChunks = 160;
 
@@ -264,6 +288,7 @@ export class OsvDecoderPipeline {
             singleMux: this.singleMux,
             standbyEye: this._standbyEye,
             bufAheadSec: this.getBufferedAheadSec(),
+            netMbps: typeof this.source.getThroughputMbps === 'function' ? this.source.getThroughputMbps() : 0,
             lastErr: this._lastDecoderError,
             nextIdx: this.nextSampleIdx,
             total: this.clipInfo.totalVideoSamples,
@@ -549,6 +574,8 @@ export class OsvDecoderPipeline {
         this._closeDecoders();
         this._needsKey0 = true;
         this._needsKey1 = true;
+        this._lastFedIdx0 = -1;
+        this._lastFedIdx1 = -1;
         this._flushed = false;
         this._lastProgressPerfMs = performance.now();
 
@@ -616,7 +643,8 @@ export class OsvDecoderPipeline {
                     }
                     this.decodedFrames++;
                     this.queue0.push(frame);
-                    this._trimQueue(this.queue0, this.hardQueueCap);
+                    const cap0 = (this.isDual && this._standbyEye === 1) ? Math.max(this.hardQueueCap, 8) : this.hardQueueCap;
+                    this._trimQueue(this.queue0, cap0);
                 },
                 error: makeErrorHandler('dec0'),
             });
@@ -635,7 +663,8 @@ export class OsvDecoderPipeline {
                             return;
                         }
                         this.queue1.push(frame);
-                        this._trimQueue(this.queue1, this.hardQueueCap);
+                        const cap1 = (this.isDual && this._standbyEye === 0) ? Math.max(this.hardQueueCap, 8) : this.hardQueueCap;
+                        this._trimQueue(this.queue1, cap1);
                     },
                     error: makeErrorHandler('dec1'),
                 });
@@ -1306,17 +1335,9 @@ export class OsvDecoderPipeline {
             // downloads never trigger false hardware-decoder recoveries.
             this._lastProgressPerfMs = performance.now();
 
-            // Prefetch the next 2 GOP chunks in background into CPU LRU cache
-            if (typeof this.source.prefetch === 'function') {
-                let cursor = startIdx + batch;
-                for (let look = 0; look < 2 && cursor < total; look++) {
-                    const nb = Math.min(this.networkBatchFrames, total - cursor);
-                    const np = this.engine.planGopRange(cursor, nb);
-                    if (np && np.length > 0 && np.length <= 48 * 1024 * 1024) {
-                        this.source.prefetch(np.offset, np.length);
-                    }
-                    cursor += nb;
-                }
+            // Kick off continuous RAM read-ahead immediately once active chunk lands
+            if (!this._inInit) {
+                this._pumpNetworkPrefetch();
             }
         } catch (err) {
             if (err?.name !== 'AbortError' && !this._disposed && epoch === this._seekEpoch) {
@@ -1350,19 +1371,25 @@ export class OsvDecoderPipeline {
             return chunk.buf.subarray(rel, rel + sample.size);
         };
 
-        const inflightCap = isSeeking ? this.maxInFlight + 1 : this.maxInFlight;
-        const queueCap = isSeeking ? this.maxQueueDepth + 1 : this.maxQueueDepth;
+        const singleActiveEye = !isSeeking && this.isDual && this._standbyEye >= 0;
+        const inflightCap = isSeeking
+            ? this.maxInFlight + 1
+            : (singleActiveEye ? Math.max(this.maxInFlight, 4) : this.maxInFlight);
+        const queueCap = isSeeking
+            ? this.maxQueueDepth + 1
+            : (singleActiveEye ? Math.max(this.maxQueueDepth, 5) : this.maxQueueDepth);
+        const hardCap = singleActiveEye ? Math.max(this.hardQueueCap, 8) : this.hardQueueCap;
 
         let fedThisTick = 0;
-        const maxPerTick = isSeeking ? 6 : Math.max(4, Math.ceil(this.playbackRate * 2));
+        const maxPerTick = isSeeking ? 6 : Math.max(4, Math.ceil(this.playbackRate * 3));
 
         while (this.nextSampleIdx < chunk.endIdx && fedThisTick < maxPerTick) {
-            const q0Pending = this.dec0.decodeQueueSize;
-            const q1Pending = this.isDual ? this.dec1.decodeQueueSize : 0;
+            const q0Pending = (this._standbyEye === 0 && !isSeeking) ? 0 : this.dec0.decodeQueueSize;
+            const q1Pending = (this.isDual && !(this._standbyEye === 1 && !isSeeking)) ? this.dec1.decodeQueueSize : 0;
             if (q0Pending >= inflightCap || q1Pending >= inflightCap) break;
             if (!isSeeking && (
-                this.queue0.length >= this.hardQueueCap ||
-                (this.isDual && this.queue1.length >= this.hardQueueCap) ||
+                this.queue0.length >= hardCap ||
+                (this.isDual && this.queue1.length >= hardCap) ||
                 ((this._standbyEye === 0 || this.queue0.length >= queueCap) &&
                  (!this.isDual || this._standbyEye === 1 || this.queue1.length >= queueCap))
             )) {
@@ -1393,15 +1420,19 @@ export class OsvDecoderPipeline {
 
             const s0 = this.engine.getSample(0, idx);
             const b0 = sliceFor(s0);
-            if (s0 && b0) {
+            if (!isSeeking && this._standbyEye === 0) {
+                // Off-screen lens 0 in full 0fps standby: zero VA-API load & zero IDR spikes
+                this._needsKey0 = true;
+                this._lastFedIdx0 = -1;
+            } else if (s0 && b0) {
                 let isKey = s0.isSync;
                 if (isKey && this.clipInfo.video0Codec.startsWith('hvc')) {
                     isKey = this.engine.isHevcIrap(0, b0);
                 }
-                if (!isSeeking && this._standbyEye === 0 && !isKey) {
-                    // Off-screen lens 0 in keyframe-only standby: skip delta frames!
-                    this._needsKey0 = true;
-                } else if (!this._needsKey0 || isKey) {
+                // Strict reference continuity guard: NEVER feed a delta frame unless its
+                // exact predecessor (idx - 1) was decoded, preventing HEVC datamosh artifacts!
+                const canFeed0 = isKey || (!this._needsKey0 && this._lastFedIdx0 === idx - 1);
+                if (canFeed0) {
                     try {
                         this.dec0.decode(new EncodedVideoChunk({
                             type: isKey ? 'key' : 'delta',
@@ -1410,25 +1441,33 @@ export class OsvDecoderPipeline {
                             data: b0,
                         }));
                         this._needsKey0 = false;
+                        this._lastFedIdx0 = idx;
                     } catch (err) {
                         this._triggerRecovery(`dec0.decode failed: ${err?.message || err}`);
                         return;
                     }
+                } else {
+                    this._needsKey0 = true;
                 }
+            } else {
+                this._needsKey0 = true;
+                this._lastFedIdx0 = -1;
             }
 
             if (this.isDual) {
                 const s1 = this.engine.getSample(1, idx);
                 const b1 = sliceFor(s1);
-                if (s1 && b1) {
+                if (!isSeeking && this._standbyEye === 1) {
+                    // Off-screen lens 1 in full 0fps standby: zero VA-API load & zero IDR spikes
+                    this._needsKey1 = true;
+                    this._lastFedIdx1 = -1;
+                } else if (s1 && b1) {
                     let isKey = s1.isSync;
                     if (isKey && this.clipInfo.video1Codec.startsWith('hvc')) {
                         isKey = this.engine.isHevcIrap(1, b1);
                     }
-                    if (!isSeeking && this._standbyEye === 1 && !isKey) {
-                        // Off-screen lens 1 in keyframe-only standby: skip delta frames!
-                        this._needsKey1 = true;
-                    } else if (!this._needsKey1 || isKey) {
+                    const canFeed1 = isKey || (!this._needsKey1 && this._lastFedIdx1 === idx - 1);
+                    if (canFeed1) {
                         try {
                             this.dec1.decode(new EncodedVideoChunk({
                                 type: isKey ? 'key' : 'delta',
@@ -1437,33 +1476,42 @@ export class OsvDecoderPipeline {
                                 data: b1,
                             }));
                             this._needsKey1 = false;
+                            this._lastFedIdx1 = idx;
                         } catch (err) {
                             this._triggerRecovery(`dec1.decode failed: ${err?.message || err}`);
                             return;
                         }
+                    } else {
+                        this._needsKey1 = true;
                     }
+                } else {
+                    this._needsKey1 = true;
+                    this._lastFedIdx1 = -1;
                 }
             }
 
-            // Feed audio packets aligned up to this frame's timestamp
-            if (this.hasAudio && this.audioDec && this.audioDec.state === 'configured' && chunk.audioCount > 0 && s0) {
+            // Advance audio index in lockstep; skip AAC decoding completely while muted
+            if (this.hasAudio && chunk.audioCount > 0 && s0) {
                 const audioEnd = chunk.audioStart + chunk.audioCount;
                 const targetPtsUs = s0.ptsUs + s0.durUs;
+                const canDecodeAudio = !this.muted && this.audioDec && this.audioDec.state === 'configured';
                 while (this.nextAudioIdx < audioEnd) {
                     if (this.nextAudioIdx < chunk.audioStart) this.nextAudioIdx = chunk.audioStart;
                     const sa = this.engine.getSample(2, this.nextAudioIdx);
                     if (!sa || sa.ptsUs > targetPtsUs) break;
-                    const ba = sliceFor(sa);
-                    if (ba) {
-                        try {
-                            this.audioDec.decode(new EncodedAudioChunk({
-                                type: 'key',
-                                timestamp: Math.round(sa.ptsUs),
-                                duration: Math.round(sa.durUs),
-                                data: ba,
-                            }));
-                        } catch {
-                            // Ignore transient audio decode errors so video never stalls
+                    if (canDecodeAudio) {
+                        const ba = sliceFor(sa);
+                        if (ba) {
+                            try {
+                                this.audioDec.decode(new EncodedAudioChunk({
+                                    type: 'key',
+                                    timestamp: Math.round(sa.ptsUs),
+                                    duration: Math.round(sa.durUs),
+                                    data: ba,
+                                }));
+                            } catch {
+                                // Ignore transient audio decode errors so video never stalls
+                            }
                         }
                     }
                     this.nextAudioIdx++;
@@ -1525,8 +1573,9 @@ export class OsvDecoderPipeline {
             this._pumpNetworkPrefetch();
         }
 
-        const needMoreFrames = (this._standbyEye !== 0 && this.queue0.length < this.maxQueueDepth) ||
-            (this.isDual && this._standbyEye !== 1 && this.queue1.length < this.maxQueueDepth);
+        const queueTarget = (this.isDual && this._standbyEye >= 0) ? Math.max(this.maxQueueDepth, 5) : this.maxQueueDepth;
+        const needMoreFrames = (this._standbyEye !== 0 && this.queue0.length < queueTarget) ||
+            (this.isDual && this._standbyEye !== 1 && this.queue1.length < queueTarget);
         if (!needMoreFrames) return;
 
         const epoch = this._seekEpoch;
@@ -1551,7 +1600,7 @@ export class OsvDecoderPipeline {
         }
     }
 
-    acquireFramePair() {
+    acquireFramePair(canAcceptFrame = true) {
         const timeUs = this.getCurrentTimeUs();
 
         if (this.mode === 'mse') {
@@ -1565,10 +1614,24 @@ export class OsvDecoderPipeline {
             };
         }
 
-        const changed = this._advanceDecodedFrames(timeUs);
-        if (changed) {
-            this._pendingSeekTarget = false;
-            this._recoveryCount = 0;
+        let changed = false;
+        if (canAcceptFrame || !this._hasDeliveredFrame || this._pendingSeekTarget) {
+            changed = this._advanceDecodedFrames(timeUs);
+            if (changed) {
+                this._pendingSeekTarget = false;
+                this._recoveryCount = 0;
+            }
+        } else {
+            // GPU upload cadence is waiting for next VSync slot (e.g. locked 30fps on 60fps stream):
+            // quietly drop stale head frames from decoded queues so the hardware decoder never backs up
+            // while keeping the closest upcoming frame ready for zero-jitter upload!
+            const staleCutoffUs = timeUs - 18000;
+            while (this.queue0.length > 2 && this._frameTs(this.queue0[0]) < staleCutoffUs) {
+                this.queue0.shift().close();
+            }
+            while (this.queue1.length > 2 && this._frameTs(this.queue1[0]) < staleCutoffUs) {
+                this.queue1.shift().close();
+            }
         }
 
         // Keep strict VRAM-bounded pipeline smoothly fed on every rAF
@@ -1716,6 +1779,9 @@ export class OsvDecoderPipeline {
     dispose() {
         this._disposed = true;
         this.playing = false;
+        if (this.source && this.source.onPrefetchDone === this._onPrefetchDone) {
+            this.source.onPrefetchDone = null;
+        }
         if (this._abort) this._abort.abort();
         this._activeChunk = null;
         this._stopScheduledAudio();
