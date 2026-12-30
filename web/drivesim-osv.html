@@ -76,7 +76,8 @@
                 <a href="https://drivesim.org/">← drivesim.org</a>
                 <span>·</span>
                 <strong>City 8K60 360° 10-bit Stream</strong>
-                <span>(C++23 WASM + WebGPU)</span>
+                <span>(C++23 WASM + WebGL2/WebGPU)</span>
+                <span id="osv-nav-rev" style="font-family:var(--osv-mono);color:#7dd3fc;"></span>
             </div>
             <div class="osv-slim-nav-right">
                 <a href="https://huggingface.co/datasets/drivesim/city_8k60_360/tree/main" target="_blank" rel="noopener">Dataset (Direct CORS 206)</a>
@@ -102,5 +103,9 @@
     </div>
 
     <script type="module" src="./osv-player.js"></script>
+    <script type="module">
+        const el = document.getElementById('osv-nav-rev');
+        if (el && window.__OSV_BUILD__) el.textContent = `· ${window.__OSV_BUILD__}`;
+    </script>
 </body>
 </html>

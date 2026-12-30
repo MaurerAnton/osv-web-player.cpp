@@ -20,6 +20,17 @@ import { OsvDecoderPipeline } from './decoder-pipeline.js';
 import { OsvGpuRenderer } from './gpu-renderer.js';
 import { ConcatenatedTimeline, fetchHfDatasetClips } from './hf-playlist.js';
 
+const MODULE_BUILD_REV = (() => {
+    try {
+        return new URL(import.meta.url).searchParams.get('v') || 'dev';
+    } catch {
+        return 'dev';
+    }
+})();
+if (typeof window !== 'undefined') {
+    window.__OSV_BUILD__ = MODULE_BUILD_REV;
+}
+
 const PRESET_NAME_MAP = {
     rectilinear: OsvPreset.RECTILINEAR,
     wide: OsvPreset.WIDE,
@@ -112,7 +123,9 @@ export class OsvPlayerElement extends HTMLElement {
         };
 
         this._rafId = 0;
+        this._rafWatchdogId = 0;
         this._lastRafMs = 0;
+        this.buildRev = MODULE_BUILD_REV;
         this._fpsAcc = 0;
         this._fpsFrames = 0;
         this._measuredFps = 0;
@@ -226,7 +239,7 @@ export class OsvPlayerElement extends HTMLElement {
                         <span class="osv-badge osv-badge-gpu" data-el="gpu-badge">GPU</span>
                     </div>
                     <div class="osv-top-actions">
-                        <span class="osv-telemetry-pill" data-el="telemetry-pill">YAW 0° · PITCH 0° · FOV 118°</span>
+                        <span class="osv-telemetry-pill" data-el="telemetry-pill">rev ${this.buildRev} · Loading...</span>
                         <button type="button" class="osv-btn" data-action="toggle-quality" hidden>Native OSV</button>
                         <button type="button" class="osv-btn" data-action="open-file" title="Open local .OSV or .LRF file">Open .OSV</button>
                         <button type="button" class="osv-btn" data-action="toggle-drawer" title="Optics, Color & Calibration">Optics &amp; Color</button>
@@ -318,6 +331,14 @@ export class OsvPlayerElement extends HTMLElement {
 
                         <section class="osv-section">
                             <div class="osv-section-title">Stream &amp; C++ WASM Diagnostics</div>
+                            <label class="osv-field-inline">
+                                <span>GPU Backend</span>
+                                <select data-ctrl="gpu-backend">
+                                    <option value="auto">Auto (WebGL2 on Linux)</option>
+                                    <option value="webgl2">WebGL2 (Safe)</option>
+                                    <option value="webgpu">WebGPU (16F HDR)</option>
+                                </select>
+                            </label>
                             <div class="osv-diag-grid" data-el="diag-grid">No clip loaded.</div>
                         </section>
                     </div>
@@ -613,6 +634,11 @@ export class OsvPlayerElement extends HTMLElement {
         };
         bindCtrl('dbg-seam', updateDbg);
         bindCtrl('dbg-grid', updateDbg);
+        bindCtrl('gpu-backend', (el) => {
+            if (this.renderer) {
+                this.renderer.switchBackend(el.value).catch((err) => this._showError(err));
+            }
+        });
 
         this.$stage.addEventListener('keydown', (e) => {
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
@@ -745,7 +771,14 @@ export class OsvPlayerElement extends HTMLElement {
             },
         });
         const preferHdr = (this.getAttribute('hdr') || 'auto') !== 'sdr';
-        await this.renderer.init(preferHdr);
+        let gpuPref = this.getAttribute('gpu') || 'auto';
+        if (typeof window !== 'undefined') {
+            const pGpu = new URLSearchParams(window.location.search).get('gpu');
+            if (pGpu === 'webgl2' || pGpu === 'webgpu' || pGpu === 'auto') gpuPref = pGpu;
+        }
+        const gpuSel = this.querySelector('[data-ctrl="gpu-backend"]');
+        if (gpuSel) gpuSel.value = gpuPref;
+        await this.renderer.init(preferHdr, gpuPref);
         if (this.renderer.canvas !== this.$canvas) {
             this.$canvas = this.renderer.canvas;
             this._bindCanvasEvents(this.$canvas);
@@ -1117,6 +1150,10 @@ export class OsvPlayerElement extends HTMLElement {
             cancelAnimationFrame(this._rafId);
             this._rafId = 0;
         }
+        if (this._rafWatchdogId) {
+            clearInterval(this._rafWatchdogId);
+            this._rafWatchdogId = 0;
+        }
         this._disposePrewarmSlot();
         if (this.decoder) {
             this.decoder.dispose();
@@ -1199,6 +1236,23 @@ export class OsvPlayerElement extends HTMLElement {
         this._lastRafMs = performance.now();
         let hudTick = 0;
 
+        // Main-thread watchdog: if WebGPU hangs Chromium's Viz compositor so rAF stops
+        // firing while the tab is visible, automatically fall back to WebGL2.
+        if (!this._rafWatchdogId && typeof setInterval !== 'undefined') {
+            this._rafWatchdogId = setInterval(() => {
+                if (typeof document !== 'undefined' && document.hidden) {
+                    this._lastRafMs = performance.now();
+                    return;
+                }
+                if (this.decoder?.playing && this.renderer?.backend === 'webgpu' &&
+                    (performance.now() - this._lastRafMs) > 3000) {
+                    console.warn('[osv-player] rAF stalled under WebGPU, switching to WebGL2...');
+                    this._lastRafMs = performance.now();
+                    this.renderer.forceWebGl2Fallback().catch(() => {});
+                }
+            }, 1000);
+        }
+
         const tick = (nowMs) => {
             this._rafId = requestAnimationFrame(tick);
             if (!this.engine || !this.decoder || !this.renderer) return;
@@ -1214,7 +1268,10 @@ export class OsvPlayerElement extends HTMLElement {
                 this._maybePrewarmNextClip();
 
                 const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
-                this.renderer.render(uniforms, pair.frame0, pair.frame1);
+                const uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1);
+                if (uploaded && this.renderer.consumesVideoFrames) {
+                    this.decoder.releaseActiveFrames();
+                }
 
                 this._fpsAcc += dtSec;
                 this._fpsFrames++;
@@ -1252,9 +1309,13 @@ export class OsvPlayerElement extends HTMLElement {
 
         const cam = this.engine.getCameraInfo();
         if (cam) {
-            const bufTag = this.decoder.isBuffering ? ' · Buffering...' : '';
+            const dbg = this.decoder.getDebugState();
+            const stateTag = dbg.recovering
+                ? ' · Recovering...'
+                : (dbg.buffering ? ' · Buffering...' : '');
+            const gpuTag = this.renderer?.backend === 'webgl2' ? 'GL2' : 'WGPU';
             this.$telemetry.textContent =
-                `YAW ${cam.yawDeg.toFixed(0)}° · PITCH ${cam.pitchDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}° · ${this._measuredFps.toFixed(0)} fps${bufTag}`;
+                `rev ${this.buildRev} · ${gpuTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const totalReqs = this.timeline
@@ -1267,7 +1328,10 @@ export class OsvPlayerElement extends HTMLElement {
                     ? `Ready (Part ${this._prewarmSlot.clipIndex + 1})`
                     : (this._prewarmPromise ? 'Loading...' : 'Standby');
                 this.$diagGrid.innerHTML = `
+                    <div><span>Build Commit</span><b>${this.buildRev}</b></div>
+                    <div><span>Renderer</span><b>${this.renderer?.backendLabel || '-'}</b></div>
                     <div><span>Codec</span><b>${info.video0Codec || '-'}</b></div>
+                    <div><span>Queues</span><b>out ${dbg.q0}/${dbg.q1} · hw ${dbg.d0}/${dbg.d1}</b></div>
                     <div><span>Audio</span><b>${info.audioCodec || 'None'} (${info.audioSampleRate || 0} Hz)</b></div>
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>

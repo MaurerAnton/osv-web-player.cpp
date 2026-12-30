@@ -64,9 +64,9 @@ export class OsvDecoderPipeline {
         // Keep <= 3 frames in-flight in each decoder and <= 3 queued frames per lens
         // (~8-10 surfaces total) while keeping GOP network buffers in cheap CPU RAM.
         const isHighRes = clipInfo.videoWidth >= 3000;
-        this.maxInFlight = isHighRes ? 3 : 6;
-        this.maxQueueDepth = isHighRes ? 3 : 8;
-        this.hardQueueCap = isHighRes ? 5 : 14;
+        this.maxInFlight = isHighRes ? 2 : 6;
+        this.maxQueueDepth = isHighRes ? 2 : 8;
+        this.hardQueueCap = isHighRes ? 4 : 14;
 
         const fps = clipInfo.nominalFps || 30;
         this.networkBatchFrames = isHighRes
@@ -85,11 +85,13 @@ export class OsvDecoderPipeline {
         /** @type {VideoFrame | null} */
         this.activeFrame1 = null;
         this.activePtsUs = -1;
+        this._hasDeliveredFrame = false;
 
         // CPU-RAM active GOP chunk cache (decouples HTTP 206 fetches from VRAM decode pacing)
         /** @type {{ startIdx: number, endIdx: number, offset: number, buf: Uint8Array, audioStart: number, audioCount: number } | null} */
         this._activeChunk = null;
         this._fetchingChunk = false;
+        this._fetchSeq = 0;
         this.nextSampleIdx = 0;
         this.nextAudioIdx = 0;
 
@@ -133,7 +135,30 @@ export class OsvDecoderPipeline {
         if (this.mode === 'mse') {
             return Boolean(this.mseVideo0 && this.mseVideo0.readyState >= 2);
         }
-        return Boolean(this.activeFrame0 && (!this.isDual || this.activeFrame1));
+        return this._hasDeliveredFrame || Boolean(this.activeFrame0 && (!this.isDual || this.activeFrame1));
+    }
+
+    /**
+     * Release currently active VideoFrames immediately after WebGL2 has copied
+     * them into persistent GL textures, returning VA-API surfaces to the iGPU pool.
+     */
+    releaseActiveFrames() {
+        if (this.activeFrame0) { try { this.activeFrame0.close(); } catch {} this.activeFrame0 = null; }
+        if (this.activeFrame1) { try { this.activeFrame1.close(); } catch {} this.activeFrame1 = null; }
+    }
+
+    getDebugState() {
+        return {
+            q0: this.queue0.length,
+            q1: this.isDual ? this.queue1.length : 0,
+            d0: this.dec0?.decodeQueueSize ?? -1,
+            d1: this.isDual ? (this.dec1?.decodeQueueSize ?? -1) : 0,
+            fetching: this._fetchingChunk,
+            buffering: this.isBuffering,
+            recovering: this._recovering,
+            nextIdx: this.nextSampleIdx,
+            total: this.clipInfo.totalVideoSamples,
+        };
     }
 
     async init(initialSeekUs = 0, autoPlay = false) {
@@ -341,8 +366,9 @@ export class OsvDecoderPipeline {
     async onGpuContextRestored() {
         if (this._disposed || this.mode !== 'webcodecs') return;
         // Close stale VideoFrames tied to the old GPU device and re-decode from current timestamp
-        if (this.activeFrame0) { try { this.activeFrame0.close(); } catch {} this.activeFrame0 = null; }
-        if (this.activeFrame1) { try { this.activeFrame1.close(); } catch {} this.activeFrame1 = null; }
+        this.releaseActiveFrames();
+        this._hasDeliveredFrame = false;
+        this.activePtsUs = -1;
         this._recoveryCount = 0;
         await this.seek(this.currentTimeUs, this.playing);
         this.cb.onStatus?.(null);
@@ -661,6 +687,7 @@ export class OsvDecoderPipeline {
         if (this._fetchingChunk) return;
 
         this._fetchingChunk = true;
+        const myFetchSeq = ++this._fetchSeq;
         const signal = this._abort?.signal;
         try {
             const startIdx = this.nextSampleIdx;
@@ -701,7 +728,9 @@ export class OsvDecoderPipeline {
                 this.cb.onError?.(err);
             }
         } finally {
-            this._fetchingChunk = false;
+            if (this._fetchSeq === myFetchSeq) {
+                this._fetchingChunk = false;
+            }
         }
     }
 
@@ -919,7 +948,7 @@ export class OsvDecoderPipeline {
         }
 
         // Keep strict VRAM-bounded pipeline smoothly fed on every rAF
-        if (this.playing || this._pendingSeekTarget || !this.activeFrame0 || (this.isDual && !this.activeFrame1)) {
+        if (this.playing || this._pendingSeekTarget || !this._hasDeliveredFrame) {
             this._pumpPacedDecode();
         }
 
@@ -937,7 +966,7 @@ export class OsvDecoderPipeline {
 
         while (this.queue0.length > 0) {
             const cand0 = this.queue0[0];
-            if (this.activeFrame0 && cand0.timestamp > timeUs + toleranceUs) {
+            if (!this._pendingSeekTarget && this.activePtsUs >= 0 && cand0.timestamp > timeUs + toleranceUs) {
                 break;
             }
             if (this.isDual) {
@@ -956,12 +985,14 @@ export class OsvDecoderPipeline {
                 this.activeFrame0 = f0;
                 this.activeFrame1 = f1;
                 this.activePtsUs = f0.timestamp;
+                this._hasDeliveredFrame = true;
                 changed = true;
             } else {
                 const f0 = this.queue0.shift();
                 if (this.activeFrame0) this.activeFrame0.close();
                 this.activeFrame0 = f0;
                 this.activePtsUs = f0.timestamp;
+                this._hasDeliveredFrame = true;
                 changed = true;
             }
         }

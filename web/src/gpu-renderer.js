@@ -7,6 +7,12 @@
 //   2. WebGL2 (universal fallback): zero-readback texImage2D(VideoFrame) +
 //      full 32-bit float Kannala-Brandt stitching & D-Log M grading.
 
+function isLinuxDesktop() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    return /Linux/i.test(ua) && !/Android/i.test(ua);
+}
+
 export class OsvGpuRenderer {
     /**
      * @param {HTMLCanvasElement} canvas
@@ -18,6 +24,7 @@ export class OsvGpuRenderer {
         this.shaderBaseUrl = shaderBaseUrl.replace(/\/$/, '');
         this.cb = callbacks;
         this.backend = 'none'; // 'webgpu' | 'webgl2'
+        this.backendPreference = 'auto'; // 'auto' | 'webgl2' | 'webgpu'
         this.hdrActive = false;
         this.colorSpace = 'srgb';
         this.backendLabel = 'Initializing...';
@@ -39,22 +46,44 @@ export class OsvGpuRenderer {
         this.glVao = null;
         this.glTex0 = null;
         this.glTex1 = null;
+        this._glTex0W = 0;
+        this._glTex0H = 0;
+        this._glTex1W = 0;
+        this._glTex1H = 0;
         this.uParamsLoc = null;
         this.uTex0Loc = null;
         this.uTex1Loc = null;
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
+        this._lastWasDual = false;
         this._hasValidGlFrame = false;
         this._glListenersBound = false;
     }
 
-    async init(preferHdr = true) {
+    /**
+     * WebGL2 copies VideoFrames into persistent GPU textures via texSubImage2D,
+     * so the decoder can close VideoFrame handles immediately to keep VA-API/iGPU
+     * surface usage minimal. WebGPU importExternalTexture requires frames to stay open.
+     */
+    get consumesVideoFrames() {
+        return this.backend === 'webgl2';
+    }
+
+    async init(preferHdr = true, backendPreference = this.backendPreference) {
         this._preferHdr = preferHdr;
+        this.backendPreference = backendPreference || 'auto';
         const displayHdr = typeof window !== 'undefined' &&
             window.matchMedia &&
             window.matchMedia('(dynamic-range: high)').matches;
 
-        if (typeof navigator !== 'undefined' && navigator.gpu && this._webgpuLossCount < 2) {
+        // On Linux desktop Chromium, WebGPU (Dawn/Vulkan ANV) + VA-API DMA-BUF
+        // importExternalTexture currently triggers Skia tile corruption and GPU queue
+        // hangs on Intel Xe. Default to battle-tested WebGL2 ANGLE/EGL on Linux unless
+        // the user explicitly opts into WebGPU.
+        const tryWebGpuFirst = this.backendPreference === 'webgpu' ||
+            (this.backendPreference === 'auto' && !isLinuxDesktop());
+
+        if (tryWebGpuFirst && typeof navigator !== 'undefined' && navigator.gpu && this._webgpuLossCount < 2) {
             try {
                 const ok = await this._initWebGpu(preferHdr && displayHdr);
                 if (ok) return;
@@ -65,8 +94,66 @@ export class OsvGpuRenderer {
 
         const okGl = await this._initWebGl2();
         if (!okGl) {
+            if (!tryWebGpuFirst && typeof navigator !== 'undefined' && navigator.gpu) {
+                const okGpu = await this._initWebGpu(preferHdr && displayHdr);
+                if (okGpu) return;
+            }
             throw new Error('Neither WebGPU nor WebGL2 is available in this browser');
         }
+    }
+
+    async switchBackend(mode) {
+        if (this._disposed || this._recovering) return;
+        this._recovering = true;
+        this.backendPreference = mode || 'auto';
+        this.cb.onContextLost?.();
+        try {
+            this._releaseGpuResources();
+            if (this.canvas.parentNode) {
+                const freshCanvas = this.canvas.cloneNode(false);
+                this.canvas.parentNode.replaceChild(freshCanvas, this.canvas);
+                this.canvas = freshCanvas;
+                this._glListenersBound = false;
+            }
+            await this.init(this._preferHdr, this.backendPreference);
+            this.cb.onContextRestored?.();
+        } finally {
+            this._recovering = false;
+        }
+    }
+
+    async forceWebGl2Fallback() {
+        if (this._disposed || this._recovering || this.backend === 'webgl2') return;
+        this._webgpuLossCount = 2;
+        await this.switchBackend('webgl2');
+    }
+
+    _releaseGpuResources() {
+        if (this.uniformBuf) { try { this.uniformBuf.destroy(); } catch {} this.uniformBuf = null; }
+        if (this.device) { try { this.device.destroy(); } catch {} this.device = null; }
+        this.gpuCtx = null;
+        this.pipeline = null;
+        this.sampler = null;
+        if (this.gl) {
+            try {
+                this.gl.deleteTexture(this.glTex0);
+                this.gl.deleteTexture(this.glTex1);
+                this.gl.deleteVertexArray(this.glVao);
+                this.gl.deleteProgram(this.glProg);
+            } catch {}
+            this.gl = null;
+        }
+        this.glTex0 = null;
+        this.glTex1 = null;
+        this._glTex0W = 0;
+        this._glTex0H = 0;
+        this._glTex1W = 0;
+        this._glTex1H = 0;
+        this._lastUploaded0 = null;
+        this._lastUploaded1 = null;
+        this._lastWasDual = false;
+        this._hasValidGlFrame = false;
+        this.backend = 'none';
     }
 
     async _initWebGpu(enableHdr) {
@@ -168,8 +255,9 @@ export class OsvGpuRenderer {
                 this.canvas.parentNode.replaceChild(freshCanvas, this.canvas);
                 this.canvas = freshCanvas;
                 this._glListenersBound = false;
+                this.backendPreference = 'webgl2';
             }
-            await this.init(this._preferHdr);
+            await this.init(this._preferHdr, this.backendPreference);
             this.cb.onContextRestored?.();
         } catch (err) {
             console.error('[osv-player] GPU recovery failed:', err);
@@ -257,6 +345,10 @@ export class OsvGpuRenderer {
         this.glVao = gl.createVertexArray();
         this.glTex0 = makeTex();
         this.glTex1 = makeTex();
+        this._glTex0W = 1;
+        this._glTex0H = 1;
+        this._glTex1W = 1;
+        this._glTex1H = 1;
         this.uParamsLoc = gl.getUniformLocation(prog, 'u_params');
         this.uTex0Loc = gl.getUniformLocation(prog, 'u_tex0');
         this.uTex1Loc = gl.getUniformLocation(prog, 'u_tex1');
@@ -266,6 +358,7 @@ export class OsvGpuRenderer {
         this.backendLabel = 'WebGL2 Float32';
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
+        this._lastWasDual = false;
         this._hasValidGlFrame = false;
 
         if (!this._glListenersBound) {
@@ -311,17 +404,21 @@ export class OsvGpuRenderer {
     /**
      * Render one stitched 360 frame directly from hardware VideoFrame(s) or <video>.
      * Never clears the screen to black when a frame is temporarily unavailable.
+     * Returns true if fresh frame(s) were uploaded into persistent textures (WebGL2).
      */
     render(uniformFloats, frame0, frame1) {
-        if (this._recovering) return;
+        if (this._recovering) return false;
         const ok0 = this._isValidFrame(frame0);
         const ok1 = frame1 ? this._isValidFrame(frame1) : ok0;
         if (this.backend === 'webgpu') {
-            if (!ok0 || !ok1) return;
+            if (!ok0 || !ok1) return false;
             this._renderWebGpu(uniformFloats, frame0, frame1 || frame0);
-        } else if (this.backend === 'webgl2') {
-            this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? (frame1 || frame0) : null);
+            return false;
         }
+        if (this.backend === 'webgl2') {
+            return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? (frame1 || frame0) : null);
+        }
+        return false;
     }
 
     _renderWebGpu(uniformFloats, frame0, frame1) {
@@ -368,34 +465,56 @@ export class OsvGpuRenderer {
         }
     }
 
+    _uploadGlTex(gl, unit, tex, frame, prevW, prevH) {
+        gl.activeTexture(unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        const fw = frame.displayWidth || frame.codedWidth || frame.videoWidth || 0;
+        const fh = frame.displayHeight || frame.codedHeight || frame.videoHeight || 0;
+        if (fw > 0 && fh > 0 && fw === prevW && fh === prevH) {
+            try {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+                return { w: prevW, h: prevH };
+            } catch {
+                // Fall back to full reallocation if surface metadata changed
+            }
+        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+        return { w: fw, h: fh };
+    }
+
     _renderWebGl2(uniformFloats, frame0, frame1) {
         const gl = this.gl;
-        if (!gl || gl.isContextLost()) return;
+        if (!gl || gl.isContextLost()) return false;
         const isVideoEl = (f) => typeof HTMLVideoElement !== 'undefined' && f instanceof HTMLVideoElement;
+        let uploadedFresh = false;
 
         if (frame0) {
             try {
-                gl.activeTexture(gl.TEXTURE0);
-                gl.bindTexture(gl.TEXTURE_2D, this.glTex0);
                 if (isVideoEl(frame0) || frame0 !== this._lastUploaded0) {
-                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame0);
-                    this._lastUploaded0 = frame0;
+                    const d0 = this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0, this._glTex0W, this._glTex0H);
+                    this._glTex0W = d0.w;
+                    this._glTex0H = d0.h;
+                    this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
+                    uploadedFresh = !isVideoEl(frame0);
                 }
-                if (frame1 && frame1 !== frame0) {
-                    gl.activeTexture(gl.TEXTURE1);
-                    gl.bindTexture(gl.TEXTURE_2D, this.glTex1);
+                const hasDual = Boolean(frame1 && frame1 !== frame0);
+                if (hasDual) {
                     if (isVideoEl(frame1) || frame1 !== this._lastUploaded1) {
-                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame1);
-                        this._lastUploaded1 = frame1;
+                        const d1 = this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1, this._glTex1W, this._glTex1H);
+                        this._glTex1W = d1.w;
+                        this._glTex1H = d1.h;
+                        this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
                     }
                 }
+                this._lastWasDual = hasDual;
                 this._hasValidGlFrame = true;
             } catch {
                 // Keep previously uploaded GPU textures intact
+                uploadedFresh = false;
             }
         }
 
-        if (!this._hasValidGlFrame) return;
+        if (!this._hasValidGlFrame) return false;
 
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
         gl.useProgram(this.glProg);
@@ -406,22 +525,15 @@ export class OsvGpuRenderer {
 
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.glTex1);
-        gl.uniform1i(this.uTex1Loc, frame1 && frame1 !== frame0 ? 1 : 0);
+        gl.uniform1i(this.uTex1Loc, this._lastWasDual ? 1 : 0);
 
         gl.uniform4fv(this.uParamsLoc, uniformFloats);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        return uploadedFresh;
     }
 
     dispose() {
         this._disposed = true;
-        if (this.uniformBuf) { try { this.uniformBuf.destroy(); } catch {} this.uniformBuf = null; }
-        if (this.device) { try { this.device.destroy(); } catch {} this.device = null; }
-        if (this.gl) {
-            this.gl.deleteTexture(this.glTex0);
-            this.gl.deleteTexture(this.glTex1);
-            this.gl.deleteVertexArray(this.glVao);
-            this.gl.deleteProgram(this.glProg);
-            this.gl = null;
-        }
+        this._releaseGpuResources();
     }
 }
