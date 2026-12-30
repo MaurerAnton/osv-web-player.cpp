@@ -81,7 +81,7 @@ function colorModeLabel(code) {
 
 export class OsvPlayerElement extends HTMLElement {
     static get observedAttributes() {
-        return ['src', 'lrf', 'hf-dataset', 'hf-branch', 'stab', 'preset', 'hdr'];
+        return ['src', 'lrf', 'hf-dataset', 'hf-branch', 'stab', 'preset', 'hdr', 'quality'];
     }
 
     constructor() {
@@ -121,7 +121,17 @@ export class OsvPlayerElement extends HTMLElement {
             volume: 0.85,
             loop: true,
             ramBufferMb: 256,
+            qualityMode: 'auto', // 'auto' | 'osv-only' | 'lrf'
         };
+
+        this._allDatasetClips = [];
+        this._playingVariant = 'osv'; // 'osv' | 'lrf'
+        this._activeFileLabel = '';
+        this._activeFileSize = 0;
+        this._autoFallbackActive = false;
+        this._fallbackReason = '';
+        this._osvGpuLossCount = 0;
+        this._noticeTimer = 0;
 
         this._rafId = 0;
         this._rafWatchdogId = 0;
@@ -142,7 +152,12 @@ export class OsvPlayerElement extends HTMLElement {
         this._pinchDist = 0;
         this._activePointers = new Map();
         this._keys = new Set();
-        this._hudVisible = true;
+        this._hudManualHidden = false;
+        this._hudAutoHidden = false;
+        this._isFullscreen = false;
+        this._pointerOverHud = false;
+        this._fsHideTimer = 0;
+        this._onFullscreenChange = null;
         this._drawerOpen = false;
         this._uiBuilt = false;
         this._loadToken = 0;
@@ -159,14 +174,19 @@ export class OsvPlayerElement extends HTMLElement {
         this._userState.presetKey = this.getAttribute('preset') || 'wide';
         this._userState.loop = this.getAttribute('loop') !== 'false';
         this._userState.muted = this.getAttribute('muted') !== 'false';
+        this._userState.qualityMode = this._normalizeQualityMode(this.getAttribute('quality') || 'auto');
         if (typeof window !== 'undefined') {
-            const pBuf = Number(new URLSearchParams(window.location.search).get('buf') || 0);
+            const sp = new URLSearchParams(window.location.search);
+            const pBuf = Number(sp.get('buf') || 0);
             if (pBuf >= 128 && pBuf <= 4096) this._userState.ramBufferMb = pBuf;
+            const pQual = sp.get('quality');
+            if (pQual) this._userState.qualityMode = this._normalizeQualityMode(pQual);
         }
         const bufSel = this.querySelector('[data-ctrl="ram-buffer"]');
         if (bufSel && [...bufSel.options].some((o) => Number(o.value) === this._userState.ramBufferMb)) {
             bufSel.value = String(this._userState.ramBufferMb);
         }
+        this._syncQualityControls();
 
         const hfDataset = this.getAttribute('hf-dataset');
         const src = this.getAttribute('src');
@@ -179,6 +199,14 @@ export class OsvPlayerElement extends HTMLElement {
     }
 
     disconnectedCallback() {
+        if (this._onFullscreenChange && typeof document !== 'undefined') {
+            document.removeEventListener('fullscreenchange', this._onFullscreenChange);
+            this._onFullscreenChange = null;
+        }
+        if (this._fsHideTimer) {
+            clearTimeout(this._fsHideTimer);
+            this._fsHideTimer = 0;
+        }
         this._teardownAll();
         if (this.renderer) {
             this.renderer.dispose();
@@ -197,7 +225,16 @@ export class OsvPlayerElement extends HTMLElement {
             this.setStabMode(newVal || 'horizon');
         } else if (name === 'preset' && this.engine) {
             this.setPreset(newVal || 'wide');
+        } else if (name === 'quality') {
+            this.setQualityMode(newVal || 'auto');
         }
+    }
+
+    _normalizeQualityMode(val) {
+        const s = String(val || 'auto').trim().toLowerCase();
+        if (s === 'osv' || s === 'osv-only' || s === 'osv_only' || s === 'strict') return 'osv-only';
+        if (s === 'lrf' || s === 'proxy' || s === 'lrf-only') return 'lrf';
+        return 'auto';
     }
 
     _resolveAssetUrls() {
@@ -224,13 +261,18 @@ export class OsvPlayerElement extends HTMLElement {
                 <div class="osv-topbar">
                     <div class="osv-brand-group">
                         <span class="osv-badge osv-badge-primary" data-el="camera-badge">OSV 360</span>
+                        <span class="osv-badge osv-badge-osv" data-el="quality-badge" hidden>NATIVE OSV</span>
                         <span class="osv-badge" data-el="spec-badge">Waiting for clip</span>
                         <span class="osv-badge osv-badge-stream" data-el="stream-badge" hidden></span>
                         <span class="osv-badge osv-badge-gpu" data-el="gpu-badge">GPU</span>
                     </div>
                     <div class="osv-top-actions">
                         <span class="osv-telemetry-pill" data-el="telemetry-pill">rev ${this.buildRev} · Loading...</span>
-                        <button type="button" class="osv-btn" data-action="toggle-quality" hidden>Native OSV</button>
+                        <select class="osv-compact-select osv-quality-select" data-ctrl="quality-mode" title="Stream quality & LRF fallback policy">
+                            <option value="auto">Auto (OSV → LRF)</option>
+                            <option value="osv-only">OSV Only (No Fallback)</option>
+                            <option value="lrf">LRF Proxy</option>
+                        </select>
                         <button type="button" class="osv-btn" data-action="open-file" title="Open local .OSV or .LRF file">Open .OSV</button>
                         <button type="button" class="osv-btn" data-action="toggle-drawer" title="Optics, Color & Calibration">Optics &amp; Color</button>
                     </div>
@@ -238,6 +280,13 @@ export class OsvPlayerElement extends HTMLElement {
 
                 <div class="osv-viewport">
                     <canvas class="osv-canvas"></canvas>
+
+                    <div class="osv-notice-banner" hidden role="status">
+                        <span class="osv-notice-text" data-el="notice-text"></span>
+                        <button type="button" class="osv-btn osv-btn-sm" data-action="notice-force-osv" hidden>Force OSV Only</button>
+                        <button type="button" class="osv-btn osv-btn-sm" data-action="notice-switch-osv" hidden>Switch to 8K OSV</button>
+                        <button type="button" class="osv-icon-btn osv-notice-close" data-action="dismiss-notice" aria-label="Dismiss">✕</button>
+                    </div>
 
                     <div class="osv-drop-overlay" hidden>
                         <div class="osv-drop-card">
@@ -347,6 +396,14 @@ export class OsvPlayerElement extends HTMLElement {
                         <section class="osv-section">
                             <div class="osv-section-title">Stream &amp; C++ WASM Diagnostics</div>
                             <label class="osv-field-inline">
+                                <span>Stream Quality</span>
+                                <select data-ctrl="quality-mode-drawer">
+                                    <option value="auto">Auto (OSV → LRF)</option>
+                                    <option value="osv-only">OSV Only (No Fallback)</option>
+                                    <option value="lrf">LRF Proxy</option>
+                                </select>
+                            </label>
+                            <label class="osv-field-inline">
                                 <span>GPU Backend</span>
                                 <select data-ctrl="gpu-backend">
                                     <option value="auto">Auto (WebGL2 on Linux)</option>
@@ -432,10 +489,13 @@ export class OsvPlayerElement extends HTMLElement {
                                 <option value="off">Stab Off</option>
                             </select>
                             <button type="button" class="osv-icon-btn" data-action="reset-view" title="Reset camera view (R)">⌖</button>
+                            <button type="button" class="osv-icon-btn" data-action="toggle-hud" title="Hide / Show UI (H)">◫</button>
                             <button type="button" class="osv-icon-btn" data-action="fullscreen" title="Fullscreen (F)">⛶</button>
                         </div>
                     </div>
                 </div>
+
+                <button type="button" class="osv-hud-restore-btn" data-action="toggle-hud" hidden title="Show player UI (H)">Show UI</button>
 
                 <input type="file" accept=".osv,.OSV,.lrf,.LRF,.mp4,.MP4" class="osv-file-input" hidden>
             </div>
@@ -454,8 +514,17 @@ export class OsvPlayerElement extends HTMLElement {
         this.$fileInput = this.querySelector('.osv-file-input');
         this.$playBtn = this.querySelector('[data-action="toggle-play"]');
         this.$muteBtn = this.querySelector('[data-action="toggle-mute"]');
-        this.$qualityBtn = this.querySelector('[data-action="toggle-quality"]');
         this.$tryLrfBtn = this.querySelector('[data-action="try-lrf"]');
+        this.$qualitySel = this.querySelector('[data-ctrl="quality-mode"]');
+        this.$qualitySelDrawer = this.querySelector('[data-ctrl="quality-mode-drawer"]');
+        this.$qualityBadge = this.querySelector('[data-el="quality-badge"]');
+        this.$notice = this.querySelector('.osv-notice-banner');
+        this.$noticeText = this.querySelector('[data-el="notice-text"]');
+        this.$noticeForceOsv = this.querySelector('[data-action="notice-force-osv"]');
+        this.$noticeSwitchOsv = this.querySelector('[data-action="notice-switch-osv"]');
+        this.$topbar = this.querySelector('.osv-topbar');
+        this.$controls = this.querySelector('.osv-controls');
+        this.$hudRestoreBtn = this.querySelector('.osv-hud-restore-btn');
         this.$seek = this.querySelector('[data-ctrl="seek"]');
         this.$scrubberBuf = this.querySelector('[data-el="scrubber-buf"]');
         this.$scrubberTicks = this.querySelector('[data-el="scrubber-ticks"]');
@@ -576,22 +645,39 @@ export class OsvPlayerElement extends HTMLElement {
                 case 'toggle-drawer':
                     this._drawerOpen = !this._drawerOpen;
                     this.$drawer.hidden = !this._drawerOpen;
+                    if (!this._drawerOpen && this._isFullscreen) this._kickFullscreenHudTimer();
+                    else this._applyHudVisibility();
                     break;
                 case 'close-drawer':
                     this._drawerOpen = false;
                     this.$drawer.hidden = true;
+                    if (this._isFullscreen) this._kickFullscreenHudTimer();
+                    else this._applyHudVisibility();
                     break;
                 case 'reset-view':
                     this.engine?.setCameraAngles(0, 0, 0);
                     this.setPreset('wide');
                     break;
+                case 'toggle-hud':
+                    this.toggleHud();
+                    break;
                 case 'fullscreen':
                     if (document.fullscreenElement) document.exitFullscreen();
                     else this.$stage.requestFullscreen?.();
                     break;
-                case 'toggle-quality':
                 case 'try-lrf':
-                    this._toggleOsvLrfSource();
+                    this.setQualityMode('lrf');
+                    break;
+                case 'notice-force-osv':
+                    this._hideNotice();
+                    this.setQualityMode('osv-only');
+                    break;
+                case 'notice-switch-osv':
+                    this._hideNotice();
+                    this.setQualityMode('auto');
+                    break;
+                case 'dismiss-notice':
+                    this._hideNotice();
                     break;
                 case 'retry':
                     this._retryPlayback();
@@ -683,6 +769,8 @@ export class OsvPlayerElement extends HTMLElement {
         };
         bindCtrl('dbg-seam', updateDbg);
         bindCtrl('dbg-grid', updateDbg);
+        bindCtrl('quality-mode', (el) => this.setQualityMode(el.value));
+        bindCtrl('quality-mode-drawer', (el) => this.setQualityMode(el.value));
         bindCtrl('gpu-backend', (el) => {
             if (this.renderer) {
                 this.renderer.switchBackend(el.value).catch((err) => this._showError(err));
@@ -719,7 +807,7 @@ export class OsvPlayerElement extends HTMLElement {
                 return;
             }
             if (k === 'r') { this.engine?.setCameraAngles(0, 0, 0); this.setPreset('wide'); return; }
-            if (k === 'h') { this._hudVisible = !this._hudVisible; this.$stage.classList.toggle('hud-hidden', !this._hudVisible); return; }
+            if (k === 'h') { this.toggleHud(); return; }
             if (k === ',') { this.decoder?.stepFrame(-1); this._syncPlayButton(); return; }
             if (k === '.') { this.decoder?.stepFrame(1); this._syncPlayButton(); return; }
             if (k === 'arrowleft') { this.seekGlobalUs(this._getCurrentGlobalUs() - 5e6).catch(() => {}); return; }
@@ -737,6 +825,84 @@ export class OsvPlayerElement extends HTMLElement {
             this._keys.delete(e.key.toLowerCase());
             this._pushKeyVelocity();
         });
+
+        // Fullscreen HUD auto-hide after 2.5s of inactivity + instant wake on pointer/touch/key
+        const onActivity = () => {
+            if (this._isFullscreen && !this._hudManualHidden) {
+                this._kickFullscreenHudTimer();
+            }
+        };
+        this.$stage.addEventListener('pointermove', onActivity, { passive: true });
+        this.$stage.addEventListener('pointerdown', onActivity, { passive: true });
+        this.$stage.addEventListener('keydown', onActivity, { passive: true });
+
+        for (const bar of [this.$topbar, this.$controls]) {
+            if (!bar) continue;
+            bar.addEventListener('pointerenter', () => {
+                this._pointerOverHud = true;
+                if (this._fsHideTimer) { clearTimeout(this._fsHideTimer); this._fsHideTimer = 0; }
+            });
+            bar.addEventListener('pointerleave', () => {
+                this._pointerOverHud = false;
+                if (this._isFullscreen && !this._hudManualHidden) this._kickFullscreenHudTimer();
+            });
+        }
+
+        if (typeof document !== 'undefined') {
+            this._onFullscreenChange = () => {
+                this._isFullscreen = document.fullscreenElement === this.$stage;
+                if (this._isFullscreen) {
+                    this._kickFullscreenHudTimer();
+                } else {
+                    if (this._fsHideTimer) { clearTimeout(this._fsHideTimer); this._fsHideTimer = 0; }
+                    this._hudAutoHidden = false;
+                    this._applyHudVisibility();
+                }
+            };
+            document.addEventListener('fullscreenchange', this._onFullscreenChange);
+        }
+    }
+
+    toggleHud(forceHidden) {
+        this._hudManualHidden = typeof forceHidden === 'boolean' ? forceHidden : !this._hudManualHidden;
+        if (!this._hudManualHidden && this._isFullscreen) {
+            this._kickFullscreenHudTimer();
+        } else {
+            if (this._fsHideTimer) { clearTimeout(this._fsHideTimer); this._fsHideTimer = 0; }
+            this._hudAutoHidden = false;
+            this._applyHudVisibility();
+        }
+    }
+
+    _kickFullscreenHudTimer() {
+        if (this._fsHideTimer) {
+            clearTimeout(this._fsHideTimer);
+            this._fsHideTimer = 0;
+        }
+        this._hudAutoHidden = false;
+        this._applyHudVisibility();
+        if (!this._isFullscreen || this._hudManualHidden) return;
+        this._fsHideTimer = setTimeout(() => {
+            this._fsHideTimer = 0;
+            if (this._isFullscreen && !this._hudManualHidden && !this._drawerOpen &&
+                !this._isScrubbing && !this._pointerOverHud) {
+                this._hudAutoHidden = true;
+                this._applyHudVisibility();
+            }
+        }, 2500);
+    }
+
+    _applyHudVisibility() {
+        const hidden = this._hudManualHidden ||
+            (this._isFullscreen && this._hudAutoHidden && !this._drawerOpen && !this._isScrubbing);
+        this.$stage.classList.toggle('hud-hidden', hidden);
+        this.$stage.classList.toggle('hud-cursor-hidden', hidden && this._isFullscreen && !this._dragging);
+        if (this.$hudRestoreBtn) {
+            this.$hudRestoreBtn.hidden = !this._hudManualHidden;
+            const isLrf = this._playingVariant === 'lrf';
+            this.$hudRestoreBtn.classList.toggle('is-lrf', isLrf);
+            this.$hudRestoreBtn.textContent = isLrf ? '⚠ LRF · Show UI' : 'Show UI';
+        }
     }
 
     _pushKeyVelocity() {
@@ -760,16 +926,25 @@ export class OsvPlayerElement extends HTMLElement {
         const token = ++this._loadToken;
         this._teardownAll();
         this.$error.hidden = true;
+        this._hideNotice();
         this._activeSourceMode = 'hf';
         this._datasetId = datasetId;
-        this._setStatus(`Discovering .OSV clips in ${datasetId}...`);
+        this._autoFallbackActive = false;
+        this._fallbackReason = '';
+        this._osvGpuLossCount = 0;
+        this._setStatus(`Discovering .OSV / .LRF clips in ${datasetId}...`);
 
         await this._ensureRenderer();
         const { clips } = await fetchHfDatasetClips(datasetId, branch);
         if (token !== this._loadToken) return;
 
-        this.timeline = new ConcatenatedTimeline(clips);
-        this._renderScrubberTicks();
+        this._allDatasetClips = clips;
+        this._rebuildDatasetTimeline();
+        this._syncQualityControls();
+
+        if (!this.timeline || this.timeline.clips.length === 0) {
+            throw new Error(`No native .OSV clips found in ${datasetId} (OSV-Only mode forbids LRF fallback).`);
+        }
 
         // Respect optional ?t=<seconds> query parameter for deep-linking into the continuous stream
         let startGlobalUs = 0;
@@ -785,36 +960,96 @@ export class OsvPlayerElement extends HTMLElement {
         this._probeRemainingClipsInBackground(token);
     }
 
+    _rebuildDatasetTimeline() {
+        if (!this._allDatasetClips.length) {
+            this.timeline = null;
+            this.$scrubberTicks.innerHTML = '';
+            return;
+        }
+        // In strict OSV-Only mode, never include LRF-only clips on the timeline!
+        const filtered = this._userState.qualityMode === 'osv-only'
+            ? this._allDatasetClips.filter((c) => Boolean(c.url))
+            : this._allDatasetClips;
+        this.timeline = new ConcatenatedTimeline(filtered);
+        this._renderScrubberTicks();
+    }
+
     async loadUrl(url) {
         const token = ++this._loadToken;
         this._teardownAll();
         this.$error.hidden = true;
-        this._activeSourceMode = (url === this.getAttribute('lrf')) ? 'lrf' : 'osv';
+        this._hideNotice();
         this._datasetId = null;
+        this._allDatasetClips = [];
         this.timeline = null;
+        this._autoFallbackActive = false;
+        this._fallbackReason = '';
+        this._osvGpuLossCount = 0;
         this.$streamBadge.hidden = true;
         this.$scrubberTicks.innerHTML = '';
 
+        const attrLrf = this.getAttribute('lrf');
+        const attrSrc = this.getAttribute('src');
+        let targetUrl = url;
+        let wantVariant = (url === attrLrf || /\.lrf(?:\?|$)/i.test(url)) ? 'lrf' : 'osv';
+        if (this._userState.qualityMode === 'osv-only') {
+            if (wantVariant === 'lrf' && attrSrc) {
+                targetUrl = attrSrc;
+                wantVariant = 'osv';
+            }
+        } else if (this._userState.qualityMode === 'lrf' && attrLrf) {
+            targetUrl = attrLrf;
+            wantVariant = 'lrf';
+        }
+        this._activeSourceMode = wantVariant;
+        this._syncQualityControls();
+
         await this._ensureRenderer();
-        const src = new HttpRangeSource(url, { maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024 });
-        const slot = await this._buildClipSlot(src, url, 0, null, token);
-        if (!slot || token !== this._loadToken) return;
-        this._installActiveSlot(slot, 0, this.hasAttribute('autoplay'));
+        try {
+            const src = new HttpRangeSource(targetUrl, { maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024 });
+            const fileName = targetUrl.split('/').pop()?.split('?')[0] || targetUrl;
+            const slot = await this._buildClipSlot(src, fileName, 0, null, token, false, 0, wantVariant);
+            if (!slot || token !== this._loadToken) return;
+            this._installActiveSlot(slot, 0, this.hasAttribute('autoplay'));
+        } catch (err) {
+            if (token !== this._loadToken) return;
+            // Auto-fallback to companion lrf="..." ONLY in 'auto' mode — NEVER in 'osv-only'!
+            if (wantVariant === 'osv' && this._userState.qualityMode === 'auto' && attrLrf && attrLrf !== targetUrl) {
+                this._autoFallbackActive = true;
+                this._fallbackReason = err?.message || '8K OSV decode failed';
+                this._activeSourceMode = 'lrf';
+                const lrfSrc = new HttpRangeSource(attrLrf, { maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024 });
+                const fileName = attrLrf.split('/').pop()?.split('?')[0] || attrLrf;
+                const slot = await this._buildClipSlot(lrfSrc, fileName, 0, null, token, false, 0, 'lrf');
+                if (!slot || token !== this._loadToken) return;
+                this._installActiveSlot(slot, 0, this.hasAttribute('autoplay'));
+                this._showLrfNotice(true, this._fallbackReason);
+                return;
+            }
+            throw err;
+        }
     }
 
     async loadFile(file) {
         const token = ++this._loadToken;
         this._teardownAll();
         this.$error.hidden = true;
+        this._hideNotice();
         this._activeSourceMode = 'local';
         this._datasetId = null;
+        this._allDatasetClips = [];
         this.timeline = null;
+        this._autoFallbackActive = false;
+        this._fallbackReason = '';
+        this._osvGpuLossCount = 0;
         this.$streamBadge.hidden = true;
         this.$scrubberTicks.innerHTML = '';
+        this._syncQualityControls();
 
         await this._ensureRenderer();
         const src = new FileByteSource(file);
-        const slot = await this._buildClipSlot(src, file.name, 0, null, token);
+        const isLrf = /\.lrf$/i.test(file.name);
+        const slot = await this._buildClipSlot(src, file.name, 0, null, token, false, 0, isLrf ? 'lrf' : 'osv');
         if (!slot || token !== this._loadToken) return;
         this._installActiveSlot(slot, 0, true);
     }
@@ -826,6 +1061,9 @@ export class OsvPlayerElement extends HTMLElement {
             onContextLost: () => {
                 // Hide cleared WebGL canvas only if CPU-RAM poster holds a valid snapshot
                 if (this.$canvas && this._hasPosterSnapshot) this.$canvas.style.opacity = '0';
+                if (this._playingVariant === 'osv') {
+                    this._osvGpuLossCount++;
+                }
                 this.decoder?.onGpuContextLost?.();
                 this._setStatus('Recovering GPU context...');
             },
@@ -838,6 +1076,15 @@ export class OsvPlayerElement extends HTMLElement {
                 }
                 if (this.$canvas) this.$canvas.style.opacity = '1';
                 this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder?.hwAccelLabel || ''}`;
+                // In Auto mode ONLY (never in OSV-Only!), if 8K OSV repeatedly crashes this GPU (>= 2 resets),
+                // automatically switch to companion .LRF proxy and display a clear LRF indicator!
+                if (this._userState.qualityMode === 'auto' &&
+                    this._playingVariant === 'osv' &&
+                    this._osvGpuLossCount >= 2 &&
+                    this._canFallbackCurrentToLrf()) {
+                    this._triggerAutoLrfFallback('Repeated GPU resets on 8K OSV');
+                    return;
+                }
                 this.decoder?.onGpuContextRestored?.();
             },
         });
@@ -879,16 +1126,265 @@ export class OsvPlayerElement extends HTMLElement {
         }
     }
 
-    _getOrCreateClipSource(clip) {
-        let src = this._sourceCache.get(clip.url);
+    _hasAnyLrfAvailable() {
+        if (this._allDatasetClips.some((c) => Boolean(c.lrfUrl))) return true;
+        if (this.timeline && this.timeline.clips.some((c) => Boolean(c.lrfUrl))) return true;
+        return Boolean(this.getAttribute('lrf'));
+    }
+
+    _hasCurrentOsvAvailable() {
+        if (this.timeline) {
+            const clip = this.timeline.clips[this._currentClipIdx];
+            return Boolean(clip?.url);
+        }
+        return Boolean(this.getAttribute('src'));
+    }
+
+    _canFallbackCurrentToLrf() {
+        if (this._userState.qualityMode !== 'auto') return false;
+        if (this._playingVariant === 'lrf') return false;
+        if (this.timeline) {
+            const clip = this.timeline.clips[this._currentClipIdx];
+            return Boolean(clip?.lrfUrl);
+        }
+        return Boolean(this.getAttribute('lrf'));
+    }
+
+    _resolveClipVariant(clip, forceVariant = null) {
+        if (forceVariant === 'lrf') {
+            if (!clip.lrfUrl) throw new Error(`No .LRF proxy available for ${clip.baseName}`);
+            return { variant: 'lrf', url: clip.lrfUrl, size: clip.lrfSize, fileName: clip.lrfBaseName || clip.baseName };
+        }
+        if (forceVariant === 'osv' || this._userState.qualityMode === 'osv-only') {
+            if (!clip.url) {
+                throw new Error(`No native .OSV available for ${clip.baseName} (OSV-Only mode forbids LRF fallback).`);
+            }
+            return { variant: 'osv', url: clip.url, size: clip.size, fileName: clip.baseName };
+        }
+        if (this._userState.qualityMode === 'lrf') {
+            if (clip.lrfUrl) {
+                return { variant: 'lrf', url: clip.lrfUrl, size: clip.lrfSize, fileName: clip.lrfBaseName || clip.baseName };
+            }
+            if (clip.url) {
+                return { variant: 'osv', url: clip.url, size: clip.size, fileName: clip.baseName };
+            }
+        }
+        // 'auto' mode: prefer OSV unless auto-fallback already engaged (or clip is LRF-only)
+        if (this._autoFallbackActive && clip.lrfUrl) {
+            return { variant: 'lrf', url: clip.lrfUrl, size: clip.lrfSize, fileName: clip.lrfBaseName || clip.baseName };
+        }
+        if (clip.url) {
+            return { variant: 'osv', url: clip.url, size: clip.size, fileName: clip.baseName };
+        }
+        if (clip.lrfUrl) {
+            return { variant: 'lrf', url: clip.lrfUrl, size: clip.lrfSize, fileName: clip.lrfBaseName || clip.baseName };
+        }
+        throw new Error(`Clip ${clip.baseName} has no playable URL`);
+    }
+
+    _getOrCreateUrlSource(url, knownSize = 0) {
+        let src = this._sourceCache.get(url);
         if (!src) {
-            src = new HttpRangeSource(clip.url, {
-                knownSize: clip.size,
+            src = new HttpRangeSource(url, {
+                knownSize,
                 maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024,
             });
-            this._sourceCache.set(clip.url, src);
+            this._sourceCache.set(url, src);
         }
         return src;
+    }
+
+    _syncQualityControls() {
+        const mode = this._userState.qualityMode;
+        const hasLrf = this._hasAnyLrfAvailable();
+        const isLocal = this._activeSourceMode === 'local';
+        for (const sel of [this.$qualitySel, this.$qualitySelDrawer]) {
+            if (!sel) continue;
+            sel.value = mode;
+            const lrfOpt = sel.querySelector('option[value="lrf"]');
+            if (lrfOpt) {
+                lrfOpt.disabled = !hasLrf;
+                lrfOpt.textContent = hasLrf ? 'LRF Proxy' : 'LRF Proxy (none uploaded)';
+            }
+            if (sel === this.$qualitySel) {
+                sel.hidden = isLocal;
+            }
+        }
+    }
+
+    _updateQualityBadge() {
+        if (!this.$qualityBadge) return;
+        const isLrf = this._playingVariant === 'lrf';
+        const isStrictOsv = !isLrf && this._userState.qualityMode === 'osv-only';
+        this.$qualityBadge.hidden = !this.clipInfo;
+        this.$qualityBadge.classList.toggle('osv-badge-lrf', isLrf);
+        this.$qualityBadge.classList.toggle('osv-badge-osv', !isLrf && !isStrictOsv);
+        this.$qualityBadge.classList.toggle('osv-badge-osv-strict', isStrictOsv);
+        if (isLrf) {
+            this.$qualityBadge.textContent = this._autoFallbackActive
+                ? '⚠ LRF PROXY · AUTO'
+                : '⚠ LRF PROXY';
+            this.$qualityBadge.title = this._autoFallbackActive
+                ? `Auto-switched to low-res LRF proxy (${this._fallbackReason || 'OSV decode fallback'})`
+                : 'Playing low-resolution .LRF proxy stream';
+        } else if (isStrictOsv) {
+            this.$qualityBadge.textContent = 'OSV ONLY';
+            this.$qualityBadge.title = 'Strict native .OSV mode (automatic LRF fallback disabled)';
+        } else {
+            this.$qualityBadge.textContent = 'NATIVE OSV';
+            this.$qualityBadge.title = 'Playing native full-resolution .OSV stream';
+        }
+        if (this.$streamBadge) {
+            this.$streamBadge.classList.toggle('is-lrf', isLrf);
+        }
+        this._applyHudVisibility();
+    }
+
+    _showLrfNotice(isAutoFallback, reason = '') {
+        if (!this.$notice || !this.$noticeText) return;
+        if (this._noticeTimer) {
+            clearTimeout(this._noticeTimer);
+            this._noticeTimer = 0;
+        }
+        const canOsv = this._hasCurrentOsvAvailable();
+        if (isAutoFallback) {
+            const shortReason = reason ? ` (${String(reason).slice(0, 90)})` : '';
+            this.$noticeText.textContent = `Switched to LRF Proxy${shortReason}`;
+            if (this.$noticeForceOsv) this.$noticeForceOsv.hidden = !canOsv;
+            if (this.$noticeSwitchOsv) this.$noticeSwitchOsv.hidden = true;
+        } else {
+            this.$noticeText.textContent = 'Playing LRF Proxy (low-resolution preview)';
+            if (this.$noticeForceOsv) this.$noticeForceOsv.hidden = true;
+            if (this.$noticeSwitchOsv) this.$noticeSwitchOsv.hidden = !canOsv;
+        }
+        this.$notice.hidden = false;
+        this._noticeTimer = setTimeout(() => {
+            this._noticeTimer = 0;
+            if (this.$notice) this.$notice.hidden = true;
+        }, isAutoFallback ? 9000 : 5000);
+    }
+
+    _hideNotice() {
+        if (this._noticeTimer) {
+            clearTimeout(this._noticeTimer);
+            this._noticeTimer = 0;
+        }
+        if (this.$notice) this.$notice.hidden = true;
+    }
+
+    async _triggerAutoLrfFallback(reason) {
+        // Hard invariant: OSV-Only mode MUST NEVER fall back to LRF!
+        if (this._userState.qualityMode !== 'auto') return false;
+        if (!this._canFallbackCurrentToLrf()) return false;
+        this._autoFallbackActive = true;
+        this._fallbackReason = reason || '8K OSV playback error';
+        this.$error.hidden = true;
+
+        const resumeGlobalUs = this._getCurrentGlobalUs();
+        const wasPlaying = Boolean(this.decoder?.playing);
+        // Free old OSV RAM cache before opening LRF
+        if (this.source?.clearCache) this.source.clearCache();
+
+        try {
+            if (this.timeline) {
+                const { clipIndex, localTimeUs } = this.timeline.resolveGlobalUs(resumeGlobalUs);
+                await this._activatePlaylistClip(clipIndex, localTimeUs, wasPlaying, this._loadToken, 'lrf');
+            } else {
+                const lrfUrl = this.getAttribute('lrf');
+                if (!lrfUrl) return false;
+                const token = ++this._loadToken;
+                const prevCam = this.engine ? this.engine.getCameraInfo() : null;
+                const src = this._getOrCreateUrlSource(lrfUrl, 0);
+                const fileName = lrfUrl.split('/').pop()?.split('?')[0] || lrfUrl;
+                const slot = await this._buildClipSlot(src, fileName, resumeGlobalUs, prevCam, token, false, 0, 'lrf');
+                if (!slot || token !== this._loadToken) return false;
+                this._installActiveSlot(slot, 0, wasPlaying);
+            }
+            this._showLrfNotice(true, this._fallbackReason);
+            return true;
+        } catch (err) {
+            this._showError(err);
+            return false;
+        }
+    }
+
+    async setQualityMode(mode) {
+        const nextMode = this._normalizeQualityMode(mode);
+        const prevMode = this._userState.qualityMode;
+        this._userState.qualityMode = nextMode;
+        if (nextMode === 'osv-only' || nextMode === 'auto') {
+            this._autoFallbackActive = false;
+            this._fallbackReason = '';
+            this._osvGpuLossCount = 0;
+        } else if (nextMode === 'lrf') {
+            this._autoFallbackActive = false;
+            this._fallbackReason = '';
+        }
+        this._syncQualityControls();
+        this._hideNotice();
+
+        if (!this.engine && !this.timeline) {
+            this._updateQualityBadge();
+            return;
+        }
+
+        const wasPlaying = Boolean(this.decoder?.playing);
+        const globalUs = this._getCurrentGlobalUs();
+
+        if (this.timeline) {
+            // Rebuild timeline in case LRF-only clips must be excluded in OSV-Only mode
+            const needRebuild = (prevMode === 'osv-only') !== (nextMode === 'osv-only');
+            if (needRebuild) {
+                this._rebuildDatasetTimeline();
+            }
+            if (!this.timeline || this.timeline.clips.length === 0) {
+                this._showError(new Error('No native .OSV clips exist in this dataset (OSV-Only mode forbids LRF fallback).'));
+                return;
+            }
+            const { clipIndex, localTimeUs } = this.timeline.resolveGlobalUs(globalUs);
+            const clip = this.timeline.clips[clipIndex];
+            const desired = this._resolveClipVariant(clip);
+            if (desired.variant === this._playingVariant && clipIndex === this._currentClipIdx && !needRebuild) {
+                // Already playing the right file (e.g. Auto OSV -> OSV Only); just update strict badge!
+                this._updateQualityBadge();
+                return;
+            }
+            if (this.source?.clearCache) this.source.clearCache();
+            try {
+                await this._activatePlaylistClip(clipIndex, localTimeUs, wasPlaying, this._loadToken);
+                if (this._playingVariant === 'lrf' && nextMode === 'lrf') {
+                    this._showLrfNotice(false);
+                }
+            } catch (err) {
+                this._showError(err);
+            }
+            return;
+        }
+
+        // Single-URL mode (src + lrf attributes)
+        const osvUrl = this.getAttribute('src');
+        const lrfUrl = this.getAttribute('lrf');
+        const wantLrf = nextMode === 'lrf' && Boolean(lrfUrl);
+        const targetVariant = wantLrf ? 'lrf' : 'osv';
+        if (targetVariant === this._playingVariant) {
+            this._updateQualityBadge();
+            return;
+        }
+        const targetUrl = wantLrf ? lrfUrl : osvUrl;
+        if (!targetUrl) return;
+        const token = ++this._loadToken;
+        const prevCam = this.engine ? this.engine.getCameraInfo() : null;
+        if (this.source?.clearCache) this.source.clearCache();
+        try {
+            const src = this._getOrCreateUrlSource(targetUrl, 0);
+            const fileName = targetUrl.split('/').pop()?.split('?')[0] || targetUrl;
+            const slot = await this._buildClipSlot(src, fileName, globalUs, prevCam, token, false, 0, targetVariant);
+            if (!slot || token !== this._loadToken) return;
+            this._installActiveSlot(slot, 0, wasPlaying);
+            if (wantLrf) this._showLrfNotice(false);
+        } catch (err) {
+            this._showError(err);
+        }
     }
 
     async _initEngineForSource(source, token) {
@@ -947,9 +1443,10 @@ export class OsvPlayerElement extends HTMLElement {
         engine.setDebugFlags(st.dbgSeam, st.dbgGrid);
     }
 
-    async _buildClipSlot(source, label, initialSeekUs, prevCamSnapshot, token, isPlaylistClip = false, clipIndex = 0) {
+    async _buildClipSlot(source, label, initialSeekUs, prevCamSnapshot, token, isPlaylistClip = false, clipIndex = 0, variant = 'osv') {
         if (!isPlaylistClip || !this.engine) {
-            this._setStatus(`Opening ${label} via CORS 206...`);
+            const kind = variant === 'lrf' ? 'LRF proxy' : 'OSV';
+            this._setStatus(`Opening ${kind} ${label} via CORS 206...`);
         }
 
         const engine = await this._initEngineForSource(source, token);
@@ -963,11 +1460,18 @@ export class OsvPlayerElement extends HTMLElement {
         }
 
         const decoder = new OsvDecoderPipeline(engine, source, clipInfo, {
-            onError: (err) => this._showError(err),
+            onError: (err) => {
+                // In Auto mode ONLY (never in OSV-Only!), fall back to .LRF on fatal OSV decoder error
+                if (variant === 'osv' && this._userState.qualityMode === 'auto' && this._canFallbackCurrentToLrf()) {
+                    this._triggerAutoLrfFallback(err?.message || 'OSV decoder error');
+                    return;
+                }
+                this._showError(err);
+            },
             onStatus: (msg) => (msg ? this._setStatus(msg) : this._hideStatus()),
-            onTierChanged: (label) => {
+            onTierChanged: (tierLabel) => {
                 if (this.renderer) {
-                    this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${label}`;
+                    this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${tierLabel}`;
                 }
                 // Single-decoder mux outputs ImageBitmaps, which require WebGL2 texSubImage2D
                 if (decoder.singleMux && this.renderer?.backend === 'webgpu') {
@@ -988,7 +1492,18 @@ export class OsvPlayerElement extends HTMLElement {
             return null;
         }
 
-        return { clipIndex, engine, source, decoder, clipInfo, ready: true };
+        const resolvedVariant = (variant === 'lrf' || clipInfo.layout === OsvLayout.SIDE_BY_SIDE_LRF) ? 'lrf' : 'osv';
+        return {
+            clipIndex,
+            engine,
+            source,
+            decoder,
+            clipInfo,
+            variant: resolvedVariant,
+            fileName: label,
+            fileSize: source.size || 0,
+            ready: true,
+        };
     }
 
     _installActiveSlot(slot, clipIndex, autoPlay) {
@@ -1001,6 +1516,16 @@ export class OsvPlayerElement extends HTMLElement {
         this.decoder = slot.decoder;
         this.clipInfo = slot.clipInfo;
         this._currentClipIdx = clipIndex;
+        this._playingVariant = slot.variant || 'osv';
+        this._activeFileLabel = slot.fileName || '';
+        this._activeFileSize = slot.fileSize || slot.source?.size || 0;
+        if (this._playingVariant === 'osv') {
+            this._osvGpuLossCount = 0;
+        }
+
+        // Let lightweight LRF proxies run at full 60fps in Auto mode even on Linux
+        this.renderer?.setSourceProfile?.(slot.clipInfo.videoWidth >= 3000);
+        this.renderer?.resetAsyncBitmaps?.();
 
         if (this.timeline) {
             this.timeline.setExactDuration(clipIndex, slot.clipInfo.durationUs);
@@ -1022,15 +1547,16 @@ export class OsvPlayerElement extends HTMLElement {
         if (this.timeline) {
             const clip = this.timeline.clips[clipIndex];
             this.$streamBadge.hidden = false;
-            this.$streamBadge.textContent = `${clip.label} · ${clipIndex + 1}/${this.timeline.clips.length} · Direct CORS 206`;
+            const streamKind = this._playingVariant === 'lrf' ? 'LRF Proxy · CORS 206' : 'Direct CORS 206';
+            this.$streamBadge.textContent = `${clip.label} · ${clipIndex + 1}/${this.timeline.clips.length} · ${streamKind}`;
         } else {
             this.$streamBadge.hidden = true;
         }
 
-        const hasLrf = Boolean(this.getAttribute('lrf'));
-        this.$qualityBtn.hidden = !hasLrf || this._activeSourceMode === 'local' || this._activeSourceMode === 'hf';
-        this.$qualityBtn.textContent = this._activeSourceMode === 'lrf' ? 'LRF Proxy' : 'Native OSV';
-        this.$tryLrfBtn.hidden = !hasLrf || this._activeSourceMode === 'lrf';
+        const canTryLrf = this._hasAnyLrfAvailable() && this._playingVariant !== 'lrf';
+        if (this.$tryLrfBtn) this.$tryLrfBtn.hidden = !canTryLrf;
+        this._syncQualityControls();
+        this._updateQualityBadge();
 
         this._syncMuteButton();
         this._hideStatus();
@@ -1045,19 +1571,39 @@ export class OsvPlayerElement extends HTMLElement {
         }
     }
 
-    async _activatePlaylistClip(clipIndex, localTimeUs, shouldPlay, token = this._loadToken) {
+    async _activatePlaylistClip(clipIndex, localTimeUs, shouldPlay, token = this._loadToken, forceVariant = null) {
         if (!this.timeline || clipIndex < 0 || clipIndex >= this.timeline.clips.length) return;
         this._switchingClip = true;
         this._disposePrewarmSlot();
 
         const prevCam = this.engine ? this.engine.getCameraInfo() : null;
         const clip = this.timeline.clips[clipIndex];
-        const source = this._getOrCreateClipSource(clip);
+        const target = this._resolveClipVariant(clip, forceVariant);
+        const source = this._getOrCreateUrlSource(target.url, target.size);
 
         try {
-            const slot = await this._buildClipSlot(source, clip.baseName, localTimeUs, prevCam, token, true, clipIndex);
+            const slot = await this._buildClipSlot(source, target.fileName, localTimeUs, prevCam, token, true, clipIndex, target.variant);
             if (!slot || token !== this._loadToken) return;
             this._installActiveSlot(slot, clipIndex, shouldPlay);
+        } catch (err) {
+            // Auto-fallback to companion .LRF ONLY when mode === 'auto' (NEVER in 'osv-only'!)
+            if (token === this._loadToken &&
+                target.variant === 'osv' &&
+                this._userState.qualityMode === 'auto' &&
+                clip.lrfUrl &&
+                forceVariant !== 'osv') {
+                this._autoFallbackActive = true;
+                this._fallbackReason = err?.message || '8K OSV decode unavailable';
+                const lrfSrc = this._getOrCreateUrlSource(clip.lrfUrl, clip.lrfSize);
+                const lrfSlot = await this._buildClipSlot(
+                    lrfSrc, clip.lrfBaseName || clip.baseName, localTimeUs, prevCam, token, true, clipIndex, 'lrf'
+                );
+                if (!lrfSlot || token !== this._loadToken) return;
+                this._installActiveSlot(lrfSlot, clipIndex, shouldPlay);
+                this._showLrfNotice(true, this._fallbackReason);
+                return;
+            }
+            throw err;
         } finally {
             this._switchingClip = false;
         }
@@ -1092,10 +1638,16 @@ export class OsvPlayerElement extends HTMLElement {
 
         const token = this._loadToken;
         const clip = this.timeline.clips[nextIdx];
-        const src = this._getOrCreateClipSource(clip);
+        let target;
+        try {
+            target = this._resolveClipVariant(clip);
+        } catch {
+            return;
+        }
+        const src = this._getOrCreateUrlSource(target.url, target.size);
         const camSnap = this.engine ? this.engine.getCameraInfo() : null;
 
-        this._prewarmPromise = this._buildClipSlot(src, clip.baseName, 0, camSnap, token, true, nextIdx)
+        this._prewarmPromise = this._buildClipSlot(src, target.fileName, 0, camSnap, token, true, nextIdx, target.variant)
             .then((slot) => {
                 if (slot && token === this._loadToken) {
                     this._prewarmSlot = slot;
@@ -1151,7 +1703,8 @@ export class OsvPlayerElement extends HTMLElement {
             const clip = this.timeline.clips[i];
             if (clip.durationExact) continue;
             try {
-                const src = this._getOrCreateClipSource(clip);
+                const target = this._resolveClipVariant(clip);
+                const src = this._getOrCreateUrlSource(target.url, target.size);
                 const eng = await this._initEngineForSource(src, token);
                 if (!eng || token !== this._loadToken) return;
                 const info = eng.getClipInfo();
@@ -1236,14 +1789,7 @@ export class OsvPlayerElement extends HTMLElement {
     }
 
     async _toggleOsvLrfSource() {
-        const osvUrl = this.getAttribute('src');
-        const lrfUrl = this.getAttribute('lrf');
-        if (!lrfUrl) return;
-        if (this._activeSourceMode === 'lrf' && osvUrl) {
-            await this.loadUrl(osvUrl).catch((e) => this._showError(e));
-        } else {
-            await this.loadUrl(lrfUrl).catch((e) => this._showError(e));
-        }
+        await this.setQualityMode(this._playingVariant === 'lrf' ? 'auto' : 'lrf');
     }
 
     _teardownAll() {
@@ -1511,6 +2057,7 @@ export class OsvPlayerElement extends HTMLElement {
             const stateTag = dbg.recovering
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
+            const srcTag = this._playingVariant === 'lrf' ? 'LRF' : 'OSV';
             const gpuTag = this.renderer?.backend === 'webgl2'
                 ? (this.renderer.uploadMode === 'bitmap' ? `GL2-${this.renderer.blitRes}` : 'GL2')
                 : 'WGPU';
@@ -1523,7 +2070,7 @@ export class OsvPlayerElement extends HTMLElement {
                 ? `${this._measuredVideoFps.toFixed(0)}v/${this._measuredFps.toFixed(0)}r fps`
                 : `${this._measuredFps.toFixed(0)} fps`;
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${gpuTag}${modeTag} · ${fpsTag} · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${srcTag} · ${gpuTag}${modeTag} · ${fpsTag} · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const gpuDbg = this.renderer?.getDebugGpuState?.() || { avgSyncMs: 0, pendingSyncs: 0, effectiveVideoFps: 60 };
@@ -1536,8 +2083,17 @@ export class OsvPlayerElement extends HTMLElement {
                 const prewarmStr = this._prewarmSlot
                     ? `Ready (Part ${this._prewarmSlot.clipIndex + 1})`
                     : (this._prewarmPromise ? 'Loading...' : 'Standby');
+                const qualLabel = this._userState.qualityMode === 'osv-only'
+                    ? 'OSV Only (No Fallback)'
+                    : (this._userState.qualityMode === 'lrf' ? 'LRF Proxy' : 'Auto (OSV → LRF)');
+                const activeSrcLabel = this._playingVariant === 'lrf'
+                    ? `<b style="color:#fbbf24">LRF PROXY · ${this._activeFileLabel || 'proxy'} (${formatBytes(this._activeFileSize)})</b>`
+                    : `<b>Native OSV · ${this._activeFileLabel || 'master'} (${formatBytes(this._activeFileSize)})</b>`;
                 this.$diagGrid.innerHTML = `
                     <div><span>Build Commit</span><b>${this.buildRev}</b></div>
+                    <div><span>Quality Policy</span><b>${qualLabel}</b></div>
+                    <div><span>Active Stream</span>${activeSrcLabel}</div>
+                    ${this._autoFallbackActive && this._fallbackReason ? `<div><span>Fallback Reason</span><b style="color:#fbbf24">${this._fallbackReason}</b></div>` : ''}
                     <div><span>Renderer</span><b>${this.renderer?.backendLabel || '-'}</b></div>
                     <div><span>Video / Render</span><b>${this._measuredVideoFps.toFixed(0)} / ${this._measuredFps.toFixed(0)} fps (target ${gpuDbg.effectiveVideoFps})</b></div>
                     <div><span>${this.renderer?.uploadMode === 'bitmap' ? 'Async Bitmap' : 'GPU Sync'}</span><b>${gpuDbg.avgSyncMs.toFixed(1)} ms (${gpuDbg.pendingSyncs} in-flight)</b></div>
@@ -1549,7 +2105,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>
                     <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}${dbg.netMbps >= 1 ? ` · ${dbg.netMbps.toFixed(0)} Mbps` : ''}</b></div>
                     <div><span>RAM Cache</span><b>${formatBytes(this.source?.cachedBytes || 0)} / ${formatBytes(this.source?.maxCacheBytes || 0)}</b></div>
-                    ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}</b></div>` : ''}
+                    ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}${this.timeline.totalLrfSizeBytes > 0 ? ` / LRF ${formatBytes(this.timeline.totalLrfSizeBytes)}` : ''}</b></div>` : ''}
                     ${this.timeline ? `<div><span>Next Clip Buffer</span><b>${prewarmStr}</b></div>` : ''}
                     <div><span>Dropped</span><b>${info.droppedFrames} file / ${this.decoder.droppedFrames} gpu</b></div>
                 `;

@@ -927,8 +927,8 @@ void OsvDemuxer::classify_tracks() noexcept {
         layout_ = VideoLayout::DualTrackOsv;
     } else if (video0_idx_ >= 0) {
         const TrackInfo& v0 = tracks_[static_cast<size_t>(video0_idx_)];
-        // DJI .LRF proxy files have a 2:1 side-by-side dual-fisheye track (e.g. 2048x1024) + djmd
-        if (djmd_idx_ >= 0 && v0.width == v0.height * 2 && !v0.is_spherical) {
+        // DJI .LRF proxy files have a 2:1 side-by-side dual-fisheye track (e.g. 2048x1024) + djmd or camd
+        if ((djmd_idx_ >= 0 || camd_size_ > 0) && v0.width == v0.height * 2 && !v0.is_spherical) {
             layout_ = VideoLayout::SideBySideLrf;
         } else {
             layout_ = VideoLayout::SingleEquirect;

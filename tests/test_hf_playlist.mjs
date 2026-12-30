@@ -117,3 +117,13 @@ console.log(
     `[PASS] Unified continuous timeline verified: ${(totalSec / 60).toFixed(2)} min total ` +
     `(${(timeline.totalSizeBytes / (1024 ** 3)).toFixed(2)} GiB), boundary at ${(boundaryUs / 1e6).toFixed(1)}s`
 );
+
+// 5. Verify LRF duration refinement never corrupts OSV bitrate estimation on mixed timelines
+const synthetic = new ConcatenatedTimeline([
+    { path: 'CAM_20261229164113_0002_D.OSV', url: 'https://x/a.osv', size: 50e9, lrfUrl: 'https://x/a.lrf', lrfSize: 2e9, label: 'A', durationUs: 1000e6, durationExact: false, startUs: 0 },
+    { path: 'CAM_20261229171114_0003_D.OSV', url: 'https://x/b.osv', size: 25e9, lrfUrl: 'https://x/b.lrf', lrfSize: 1e9, label: 'B', durationUs: 1000e6, durationExact: false, startUs: 0 },
+]);
+synthetic.setExactDuration(0, 1800e6);
+assert.ok(Math.abs(synthetic.clips[1].durationUs - 900e6) < 1e6, 'Second clip duration should scale proportionally by OSV bytes');
+assert.equal(synthetic.totalLrfSizeBytes, 3e9);
+console.log('[PASS] Companion .LRF + .OSV timeline bitrate scaling verified');

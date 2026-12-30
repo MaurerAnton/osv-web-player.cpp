@@ -89,6 +89,7 @@ export class OsvGpuRenderer {
         // display refresh, while video upload cadence starts at rock-solid 30fps on Linux
         // desktop (user can override to 60fps anytime via Video Rate or ?vfps=60).
         this.videoFpsMode = 'auto'; // 'auto' | '60' | '30'
+        this._sourceIsHighRes = true;
         this.effectiveVideoFps = linux ? 30 : 60;
         this._adaptiveLastChangeMs = 0;
         this._fastFramesStreakMs = 0;
@@ -137,13 +138,28 @@ export class OsvGpuRenderer {
         if (this._bmpReady1) { try { this._bmpReady1.close(); } catch {} this._bmpReady1 = null; }
     }
 
+    /**
+     * Inform the renderer whether the active clip is high-res 8K OSV (>= 3000px)
+     * or lightweight LRF proxy (< 3000px) so LRF runs at full native 60fps in Auto mode.
+     */
+    setSourceProfile(isHighRes) {
+        this._sourceIsHighRes = Boolean(isHighRes);
+        if (this.videoFpsMode === 'auto') {
+            this.effectiveVideoFps = (this._sourceIsHighRes && (this._glLossCount > 0 || this.uploadMode === 'bitmap' || isLinuxDesktop()))
+                ? 30
+                : 60;
+        }
+    }
+
     setVideoFpsMode(mode) {
         if (mode === '30' || mode === '60') {
             this.videoFpsMode = mode;
             this.effectiveVideoFps = Number(mode);
         } else {
             this.videoFpsMode = 'auto';
-            this.effectiveVideoFps = (this._glLossCount > 0 || this.uploadMode === 'bitmap' || isLinuxDesktop()) ? 30 : 60;
+            this.effectiveVideoFps = (this._sourceIsHighRes && (this._glLossCount > 0 || this.uploadMode === 'bitmap' || isLinuxDesktop()))
+                ? 30
+                : 60;
         }
         this._fastFramesStreakMs = 0;
         this._slowFramesStreakMs = 0;
@@ -203,6 +219,10 @@ export class OsvGpuRenderer {
             this._pollRetiringBatches(nowMs);
         }
         if (this.backend !== 'webgl2' || this.videoFpsMode !== 'auto' || !playing) return;
+        if (!this._sourceIsHighRes) {
+            this.effectiveVideoFps = 60;
+            return;
+        }
         if (this._glLossCount > 0 || this.uploadMode === 'bitmap') {
             this.effectiveVideoFps = 30;
             return;
@@ -300,12 +320,20 @@ export class OsvGpuRenderer {
 
         const myEpoch = this._bmpEpoch;
         const res = this.blitRes || 1536;
+        const fw = frame.displayWidth || frame.codedWidth || 0;
+        const fh = frame.displayHeight || frame.codedHeight || 0;
+        // Preserve native 1:1 resolution & exact 2:1 aspect ratio for lightweight .LRF proxies
+        // (e.g. 2048x1024 or 1536x768) without unnecessary resampling or squashing into a square!
+        let bmpOpts = undefined;
+        if (fw > 2600 || fh > 1600) {
+            const scale = res / Math.max(fw, fh, 1);
+            const rw = Math.max(2, Math.round((fw * scale) / 2) * 2);
+            const rh = Math.max(2, Math.round((fh * scale) / 2) * 2);
+            bmpOpts = { resizeWidth: rw, resizeHeight: rh, resizeQuality: 'low' };
+        }
         const t0 = performance.now();
-        createImageBitmap(frame, {
-            resizeWidth: res,
-            resizeHeight: res,
-            resizeQuality: 'low',
-        }).then((bmp) => {
+        const prom = bmpOpts ? createImageBitmap(frame, bmpOpts) : createImageBitmap(frame);
+        prom.then((bmp) => {
             if (this._disposed || myEpoch !== this._bmpEpoch) {
                 try { bmp.close(); } catch {}
                 return;

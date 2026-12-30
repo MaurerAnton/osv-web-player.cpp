@@ -72,32 +72,60 @@ export async function fetchHfDatasetClips(datasetId, branch = 'main') {
         return `https://huggingface.co/datasets/${cleanRepo}/resolve/${encodeURIComponent(branch)}/${encoded}`;
     };
 
-    // Index any companion .LRF proxy files by stem name
-    const lrfMap = new Map();
+    // Index companion .LRF proxy files by full stem, basename stem, and capture timestamp+seq
+    // so .LRF files work whether placed next to .OSV files, inside an lrf/ subfolder, or with
+    // differing camera suffixes (e.g. _D.OSV paired with _L.LRF).
+    const lrfByPathStem = new Map();
+    const lrfByBaseStem = new Map();
+    const lrfByChrono = new Map();
+    const allLrfs = [];
     for (const item of entries) {
-        if (item.type === 'file' && /\.lrf$/i.test(item.path)) {
-            const stem = item.path.replace(/\.lrf$/i, '').toLowerCase();
-            lrfMap.set(stem, {
-                url: resolveUrlFor(item.path),
-                size: Number(item.size || item.lfs?.size || 0),
-            });
+        if (item.type !== 'file' || !/\.lrf$/i.test(item.path)) continue;
+        const size = Number(item.size || item.lfs?.size || 0);
+        if (size <= 0) continue;
+        const meta = parseChronologicalKey(item.path);
+        const pathStem = item.path.replace(/\.lrf$/i, '').toLowerCase();
+        const baseStem = meta.baseName.replace(/\.lrf$/i, '').toLowerCase();
+        const rec = {
+            path: item.path,
+            url: resolveUrlFor(item.path),
+            size,
+            baseName: meta.baseName,
+            meta,
+            matched: false,
+        };
+        allLrfs.push(rec);
+        lrfByPathStem.set(pathStem, rec);
+        if (!lrfByBaseStem.has(baseStem)) lrfByBaseStem.set(baseStem, rec);
+        if (meta.hasTimestamp) {
+            const cKey = `${meta.timestampMs}:${meta.sequence}`;
+            if (!lrfByChrono.has(cKey)) lrfByChrono.set(cKey, rec);
         }
     }
 
-    const osvClips = [];
+    const clips = [];
     for (const item of entries) {
         if (item.type !== 'file' || !/\.osv$/i.test(item.path)) continue;
         const size = Number(item.size || item.lfs?.size || 0);
         if (size <= 0) continue;
         const meta = parseChronologicalKey(item.path);
-        const stem = item.path.replace(/\.osv$/i, '').toLowerCase();
-        const lrf = lrfMap.get(stem) || null;
-        osvClips.push({
+        const pathStem = item.path.replace(/\.osv$/i, '').toLowerCase();
+        const baseStem = meta.baseName.replace(/\.osv$/i, '').toLowerCase();
+        const chronoKey = meta.hasTimestamp ? `${meta.timestampMs}:${meta.sequence}` : null;
+
+        let lrf = lrfByPathStem.get(pathStem) || lrfByBaseStem.get(baseStem) ||
+            (chronoKey ? lrfByChrono.get(chronoKey) : null) || null;
+        if (lrf && lrf.matched) lrf = null;
+        if (lrf) lrf.matched = true;
+
+        clips.push({
             path: item.path,
             url: resolveUrlFor(item.path),
             size,
+            lrfPath: lrf ? lrf.path : null,
             lrfUrl: lrf ? lrf.url : null,
             lrfSize: lrf ? lrf.size : 0,
+            lrfBaseName: lrf ? lrf.baseName : null,
             hasTimestamp: meta.hasTimestamp,
             timestampMs: meta.timestampMs,
             sequence: meta.sequence,
@@ -110,21 +138,48 @@ export async function fetchHfDatasetClips(datasetId, branch = 'main') {
         });
     }
 
+    // Include any standalone .LRF clips that have no companion .OSV yet (only played in Auto/LRF,
+    // strictly skipped in OSV-Only mode!)
+    for (const lrf of allLrfs) {
+        if (lrf.matched) continue;
+        const meta = lrf.meta;
+        clips.push({
+            path: lrf.path,
+            url: null,
+            size: 0,
+            lrfPath: lrf.path,
+            lrfUrl: lrf.url,
+            lrfSize: lrf.size,
+            lrfBaseName: lrf.baseName,
+            hasTimestamp: meta.hasTimestamp,
+            timestampMs: meta.timestampMs,
+            sequence: meta.sequence,
+            label: meta.label,
+            baseName: lrf.baseName,
+            // Typical DJI Osmo 360 .LRF bitrate (~2.5 MB/s = 20 Mbps)
+            durationUs: Math.max(1e6, (lrf.size / (2.5 * 1024 * 1024)) * 1e6),
+            durationExact: false,
+            startUs: 0,
+        });
+    }
+
     // Chronological order: capture timestamp -> camera sequence number -> natural path
-    osvClips.sort((a, b) => {
+    clips.sort((a, b) => {
         if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
         if (a.sequence !== b.sequence) return a.sequence - b.sequence;
         return a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' });
     });
 
-    if (osvClips.length === 0) {
-        throw new Error(`No .OSV video files found in HuggingFace dataset ${cleanRepo}`);
+    if (clips.length === 0) {
+        throw new Error(`No .OSV or .LRF video files found in HuggingFace dataset ${cleanRepo}`);
     }
 
     return {
         datasetId: cleanRepo,
         branch,
-        clips: osvClips,
+        clips,
+        hasAnyOsv: clips.some((c) => Boolean(c.url)),
+        hasAnyLrf: clips.some((c) => Boolean(c.lrfUrl)),
     };
 }
 
@@ -145,20 +200,32 @@ export class ConcatenatedTimeline {
         clip.durationUs = durationUs;
         clip.durationExact = true;
 
-        // Refine unprobed clips using measured average bytes/us from probed clips
-        let exactBytes = 0;
-        let exactDurUs = 0;
+        // Refine unprobed clips using measured average bytes/us for OSV clips and LRF-only clips separately
+        let exactOsvBytes = 0, exactOsvDurUs = 0;
+        let exactLrfBytes = 0, exactLrfDurUs = 0;
         for (const c of this.clips) {
-            if (c.durationExact && c.size > 0 && c.durationUs > 0) {
-                exactBytes += c.size;
-                exactDurUs += c.durationUs;
+            if (!c.durationExact || c.durationUs <= 0) continue;
+            if (c.size > 0) {
+                exactOsvBytes += c.size;
+                exactOsvDurUs += c.durationUs;
+            } else if (c.lrfSize > 0) {
+                exactLrfBytes += c.lrfSize;
+                exactLrfDurUs += c.durationUs;
             }
         }
-        if (exactBytes > 0 && exactDurUs > 0) {
-            const bytesPerUs = exactBytes / exactDurUs;
+        if (exactOsvBytes > 0 && exactOsvDurUs > 0) {
+            const bytesPerUs = exactOsvBytes / exactOsvDurUs;
             for (const c of this.clips) {
                 if (!c.durationExact && c.size > 0) {
                     c.durationUs = Math.max(1e6, c.size / bytesPerUs);
+                }
+            }
+        }
+        if (exactLrfBytes > 0 && exactLrfDurUs > 0) {
+            const bytesPerUs = exactLrfBytes / exactLrfDurUs;
+            for (const c of this.clips) {
+                if (!c.durationExact && c.size === 0 && c.lrfSize > 0) {
+                    c.durationUs = Math.max(1e6, c.lrfSize / bytesPerUs);
                 }
             }
         }
@@ -168,13 +235,16 @@ export class ConcatenatedTimeline {
     recompute() {
         let cursor = 0;
         let totalBytes = 0;
+        let totalLrfBytes = 0;
         for (const c of this.clips) {
             c.startUs = cursor;
             cursor += c.durationUs;
             totalBytes += c.size || 0;
+            totalLrfBytes += c.lrfSize || 0;
         }
         this.totalDurationUs = Math.max(cursor, 1);
         this.totalSizeBytes = totalBytes;
+        this.totalLrfSizeBytes = totalLrfBytes;
     }
 
     /**
