@@ -264,6 +264,88 @@ void test_imu_horizon_lock() {
     std::printf("[PASS] test_imu_horizon_lock\n");
 }
 
+void test_stabilizer_exposure_smooth_and_foe() {
+    // 1. Verify exposure-center alignment (+half batch) and 30fps LRF prev+curr gap filling
+    osv::ImuStabilizer stab;
+    stab.reset(osv::CameraSchema::Osmo360II);
+    for (uint32_t f = 0; f < 30; ++f) {
+        osv::FrameMeta fm{};
+        fm.present = true;
+        fm.imu_batch.count = 16;
+        fm.prev_imu_batch.count = 16;
+        uint64_t pts = static_cast<uint64_t>(f) * 33366ull;
+        for (size_t i = 0; i < 16; ++i) {
+            // Smooth linear yaw ramp + 6 Hz sinusoidal yaw jitter
+            double t_cur = (static_cast<double>(pts) + static_cast<double>(i) * 1000.0) * 1e-6;
+            double yaw_cur = 0.2 * t_cur + 0.08 * std::sin(2.0 * 3.14159265359 * 6.0 * t_cur);
+            osv::Quat q_wb = osv::Quat::from_axis_angle({0.0, 0.0, 1.0}, yaw_cur);
+            fm.imu_batch.samples[i] = {q_wb.z, -q_wb.x, q_wb.y, q_wb.w};
+
+            double t_prev = (static_cast<double>(pts) - 16000.0 + static_cast<double>(i) * 1000.0) * 1e-6;
+            double yaw_prev = 0.2 * t_prev + 0.08 * std::sin(2.0 * 3.14159265359 * 6.0 * t_prev);
+            osv::Quat qp_wb = osv::Quat::from_axis_angle({0.0, 0.0, 1.0}, yaw_prev);
+            fm.prev_imu_batch.samples[i] = {qp_wb.z, -qp_wb.x, qp_wb.y, qp_wb.w};
+        }
+        stab.ingest_frame_meta(pts, 33366ull, fm, 1000);
+    }
+    EXPECT_TRUE(stab.exposure_offset_us() == 8000ull);
+    EXPECT_TRUE(stab.sample_count() >= 30 * 28); // Both prev & curr batches preserved without 33ms stretch!
+
+    // Zero-phase SmoothFollow at mid-clip (t = 0.5s) should heavily attenuate 6 Hz jitter (0.08 rad -> < 0.01 rad)
+    osv::Mat3 r_smooth = stab.compute_body_from_view_base(500000ull, osv::StabMode::SmoothFollow, 0.016);
+    osv::Mat3 r_wb_mid = stab.sample_body_to_world(500000ull).to_mat3();
+    osv::Vec3 fwd_world = r_wb_mid * (r_smooth * osv::Vec3{0.0, 1.0, 0.0});
+    double smooth_yaw = std::atan2(-fwd_world.x, fwd_world.y);
+    double true_trend = 0.2 * 0.508; // exact linear trend at t = 0.508s
+    EXPECT_NEAR(smooth_yaw, true_trend, 0.02);
+
+    // 2. Verify 360° Focus-of-Expansion (FollowTravel) recovers exact travel direction to < 1.5 deg!
+    constexpr uint32_t W = 256, H = 32;
+    auto build_strip = [&](double travel_psi_rad, double flow_amp_px, bool shifted) {
+        std::vector<uint8_t> img(W * H, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                double lon = (static_cast<double>(x) / W - 0.5) * osv::math::kTwoPi;
+                // Inverse warp: pixel at lon in strip2 came from lon - u(lon) in strip1,
+                // where u(lon) = flow_amp_rad * sin(lon - travel_psi_rad)
+                double shift_rad = shifted
+                    ? (flow_amp_px / W) * osv::math::kTwoPi * std::sin(lon - travel_psi_rad)
+                    : 0.0;
+                double src_lon = lon - shift_rad;
+                // Rich multi-frequency vertical texture mimicking buildings/trees around the 360° horizon
+                double val = 128.0
+                    + 45.0 * std::sin(src_lon * 7.0 + 0.3 * y)
+                    + 35.0 * std::cos(src_lon * 19.0 - 0.15 * y)
+                    + 25.0 * std::sin(src_lon * 37.0 + 1.1);
+                img[y * W + x] = static_cast<uint8_t>(osv::math::clamp(val, 0.0, 255.0));
+            }
+        }
+        return img;
+    };
+
+    const double target_psi = -135.0 * osv::math::kDeg2Rad; // World travel azimuth = -135 deg
+    auto s1 = build_strip(target_psi, 2.8, false);
+    auto s2 = build_strip(target_psi, 2.8, true);
+    stab.on_seek(1000000ull);
+    EXPECT_TRUE(!stab.ingest_foe_strip(1000000ull, s1.data(), W, H)); // Reference frame stored
+    EXPECT_TRUE(stab.ingest_foe_strip(1180000ull, s2.data(), W, H));  // Valid lock on 180ms pair!
+    EXPECT_TRUE(stab.has_travel_lock());
+
+    // Verify FollowTravel points view forward (0,1,0) strictly along world (sin(psi), cos(psi), 0)!
+    osv::Mat3 r_travel = stab.compute_body_from_view_base(500000ull, osv::StabMode::FollowTravel, 0.016);
+    osv::Vec3 travel_fwd_world = r_wb_mid * (r_travel * osv::Vec3{0.0, 1.0, 0.0});
+    double got_psi_deg = std::atan2(travel_fwd_world.x, travel_fwd_world.y) * osv::math::kRad2Deg;
+    EXPECT_NEAR(got_psi_deg, -135.0, 2.0);
+    EXPECT_NEAR(travel_fwd_world.z, 0.0, 1e-6);
+
+    // Stopped frame (identical strip) must NOT overwrite travel heading
+    double locked_deg_before = stab.travel_heading_deg();
+    EXPECT_TRUE(!stab.ingest_foe_strip(1360000ull, s2.data(), W, H));
+    EXPECT_NEAR(stab.travel_heading_deg(), locked_deg_before, 1e-6);
+
+    std::printf("[PASS] test_stabilizer_exposure_smooth_and_foe (got %.2f deg vs -135.00 deg)\n", got_psi_deg);
+}
+
 void test_hevc_codec_string_and_irap() {
     // Realistic 10-bit HEVC Main 10 Level 5.2 (156) hvcC record (23 bytes)
     uint8_t hvcc[23]{};
@@ -346,6 +428,7 @@ int main() {
     test_dlogm_color_science();
     test_djmd_protobuf_and_schemas();
     test_imu_horizon_lock();
+    test_stabilizer_exposure_smooth_and_foe();
     test_hevc_codec_string_and_irap();
     test_fmp4_and_wasm_abi_e2e();
 

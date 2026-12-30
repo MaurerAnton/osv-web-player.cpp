@@ -46,6 +46,7 @@ const STAB_NAME_MAP = {
     horizon: OsvStabMode.HORIZON_LOCK,
     full: OsvStabMode.FULL_LOCK,
     smooth: OsvStabMode.SMOOTH_FOLLOW,
+    travel: OsvStabMode.FOLLOW_TRAVEL,
 };
 
 function formatTime(sec, forceHours = false) {
@@ -104,7 +105,7 @@ export class OsvPlayerElement extends HTMLElement {
 
         // Persistent user viewing/color/optics settings carried seamlessly across clips
         this._userState = {
-            stabKey: 'horizon',
+            stabKey: 'smooth',
             presetKey: 'wide',
             colorIn: -1,
             colorOut: 0,
@@ -170,7 +171,7 @@ export class OsvPlayerElement extends HTMLElement {
             this._bindEvents();
             this._uiBuilt = true;
         }
-        this._userState.stabKey = this.getAttribute('stab') || 'horizon';
+        this._userState.stabKey = this.getAttribute('stab') || 'smooth';
         this._userState.presetKey = this.getAttribute('preset') || 'wide';
         this._userState.loop = this.getAttribute('loop') !== 'false';
         this._userState.muted = this.getAttribute('muted') !== 'false';
@@ -181,10 +182,16 @@ export class OsvPlayerElement extends HTMLElement {
             if (pBuf >= 128 && pBuf <= 4096) this._userState.ramBufferMb = pBuf;
             const pQual = sp.get('quality');
             if (pQual) this._userState.qualityMode = this._normalizeQualityMode(pQual);
+            const pStab = (sp.get('stab') || '').trim().toLowerCase();
+            if (pStab && pStab in STAB_NAME_MAP) this._userState.stabKey = pStab;
         }
         const bufSel = this.querySelector('[data-ctrl="ram-buffer"]');
         if (bufSel && [...bufSel.options].some((o) => Number(o.value) === this._userState.ramBufferMb)) {
             bufSel.value = String(this._userState.ramBufferMb);
+        }
+        const stabSel = this.querySelector('[data-ctrl="stab"]');
+        if (stabSel && this._userState.stabKey in STAB_NAME_MAP) {
+            stabSel.value = this._userState.stabKey;
         }
         this._syncQualityControls();
 
@@ -483,9 +490,10 @@ export class OsvPlayerElement extends HTMLElement {
 
                         <div class="osv-bar-right">
                             <select class="osv-compact-select" data-ctrl="stab" title="IMU Stabilization Mode">
-                                <option value="horizon" selected>Horizon Lock</option>
+                                <option value="smooth" selected>Smooth Follow</option>
+                                <option value="travel">Follow Travel</option>
+                                <option value="horizon">Horizon Lock</option>
                                 <option value="full">Full World Lock</option>
-                                <option value="smooth">Smooth Follow</option>
                                 <option value="off">Stab Off</option>
                             </select>
                             <button type="button" class="osv-icon-btn" data-action="reset-view" title="Reset camera view (R)">⌖</button>
@@ -1423,7 +1431,7 @@ export class OsvPlayerElement extends HTMLElement {
 
     _applyUserStateToEngine(engine, prevCamSnapshot = null) {
         const st = this._userState;
-        engine.setStabMode(STAB_NAME_MAP[st.stabKey] ?? OsvStabMode.HORIZON_LOCK);
+        engine.setStabMode(STAB_NAME_MAP[st.stabKey] ?? OsvStabMode.SMOOTH_FOLLOW);
         if (prevCamSnapshot) {
             engine.setProjection(prevCamSnapshot.projection);
             engine.setEyeOffset(prevCamSnapshot.eyeOffset);
@@ -1526,6 +1534,7 @@ export class OsvPlayerElement extends HTMLElement {
         // Let lightweight LRF proxies run at full 60fps in Auto mode even on Linux
         this.renderer?.setSourceProfile?.(slot.clipInfo.videoWidth >= 3000);
         this.renderer?.resetAsyncBitmaps?.();
+        this.renderer?.resetDisplayedPts?.();
 
         if (this.timeline) {
             this.timeline.setExactDuration(clipIndex, slot.clipInfo.durationUs);
@@ -1853,12 +1862,20 @@ export class OsvPlayerElement extends HTMLElement {
     }
 
     setStabMode(name) {
-        const key = String(name || 'horizon').toLowerCase();
-        this._userState.stabKey = key;
-        const id = STAB_NAME_MAP[key] ?? OsvStabMode.HORIZON_LOCK;
+        const key = String(name || 'smooth').toLowerCase();
+        const resolved = (key in STAB_NAME_MAP) ? key : 'smooth';
+        const changedToTravel = resolved === 'travel' && this._userState.stabKey !== 'travel';
+        this._userState.stabKey = resolved;
+        const id = STAB_NAME_MAP[resolved] ?? OsvStabMode.SMOOTH_FOLLOW;
         this.engine?.setStabMode(id);
+        if (changedToTravel) {
+            const curUs = this.renderer?.displayedPtsUs >= 0
+                ? this.renderer.displayedPtsUs
+                : (this.decoder?.getCurrentTimeUs?.() || 0);
+            this.engine?.onSeek?.(curUs);
+        }
         const sel = this.querySelector('[data-ctrl="stab"]');
-        if (sel) sel.value = key;
+        if (sel) sel.value = resolved;
     }
 
     _syncPlayButton() {
@@ -1928,37 +1945,61 @@ export class OsvPlayerElement extends HTMLElement {
                 // Pre-warm the next chronological clip before reaching the boundary
                 this._maybePrewarmNextClip();
 
-                const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
+                const isTravelMode = this._userState.stabKey === 'travel';
                 const forceBoth = this._dragging || this._keys.size > 0;
+                const needBothEyes = forceBoth || isTravelMode;
                 const useAsyncBitmap = this.renderer.backend === 'webgl2' &&
                     this.renderer.uploadMode === 'bitmap' &&
                     this.decoder.mode === 'webcodecs';
 
+                // 1) In WebGL2 Async Bitmap mode, commit completed bitmaps BEFORE computing
+                //    IMU uniforms so stabilization is phase-locked to the exact texture in GPU VRAM!
                 let uploaded = false;
+                if (useAsyncBitmap) {
+                    uploaded = this.renderer.commitReadyAsyncBitmaps(this.decoder.isDual);
+                }
+
+                // 2) Lock stabilization timestamp to the exact displayed frame PTS (0 ms lag, zero sawtooth!)
+                const stabTimeUs = this.renderer.resolveStabPtsUs(
+                    pair.frame0, pair.frame1, pair.pts0, pair.pts1, pair.timeUs,
+                    { playing: this.decoder.playing, isDual: this.decoder.isDual }
+                );
+                const uniforms = this.engine.updateUniforms(dtSec, stabTimeUs, width, height);
+
                 if (useAsyncBitmap) {
                     // Transfer sole ownership of ready frames into the renderer's off-main-thread
                     // createImageBitmap pipeline when the converter is idle; renderer always closes them.
                     let in0 = null;
                     let in1 = null;
+                    let inPts0 = -1;
+                    let inPts1 = -1;
                     if (canUpload && (pair.frame0 || pair.frame1)) {
                         const taken = this.decoder.takeActiveFramesBySlot();
                         in0 = taken.frame0;
                         in1 = taken.frame1;
+                        inPts0 = taken.pts0;
+                        inPts1 = taken.pts1;
                     }
-                    uploaded = this.renderer.render(uniforms, in0, in1, {
+                    const extraUp = this.renderer.render(uniforms, in0, in1, {
                         playing: this.decoder.playing,
                         forceBoth,
+                        needBothEyes,
                         isDual: this.decoder.isDual,
                         takeOwnership: true,
+                        pts0: inPts0,
+                        pts1: inPts1,
                     });
-                    if (uploaded) {
+                    if (uploaded || extraUp) {
                         this._videoFpsFrames++;
                     }
                 } else {
                     uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1, {
                         playing: this.decoder.playing,
                         forceBoth,
+                        needBothEyes,
                         isDual: this.decoder.isDual,
+                        pts0: pair.pts0,
+                        pts1: pair.pts1,
                     });
                     if (uploaded) {
                         this._videoFpsFrames++;
@@ -1969,13 +2010,29 @@ export class OsvPlayerElement extends HTMLElement {
                     }
                 }
 
+                // 3) Async GPU 256x32 horizon strip capture for 360° Focus-of-Expansion (Follow Travel)
+                if (isTravelMode && this.decoder.playing && stabTimeUs >= 0) {
+                    const foeUniforms = this.engine.getFoeUniforms(stabTimeUs, 256, 128);
+                    this.renderer.captureFoeStrip(
+                        foeUniforms,
+                        stabTimeUs,
+                        pair.frame0,
+                        pair.frame1,
+                        (capPtsUs, lumaBytes, sw, sh) => {
+                            if (this.engine && this._userState.stabKey === 'travel') {
+                                this.engine.ingestFoeStrip(capPtsUs, lumaBytes, sw, sh);
+                            }
+                        }
+                    );
+                }
+
                 // Drive full 0fps off-screen eye standby on WebGL2: engage IMMEDIATELY on
                 // startup (zero 2-eye VA-API spike on Frame 0!) and apply a short 350ms
                 // hysteresis only right after interactive drag/key rotation stops.
-                if (forceBoth) {
+                if (needBothEyes) {
                     this._lastInteractiveMs = nowMs;
                 }
-                if (this.renderer.backend === 'webgl2' && this.decoder.playing && !forceBoth) {
+                if (this.renderer.backend === 'webgl2' && this.decoder.playing && !needBothEyes) {
                     const vis = this.renderer.lastVisibleLenses;
                     const wantStandby = (vis && vis.v0 && !vis.v1) ? 1 : ((vis && !vis.v0 && vis.v1) ? 0 : -1);
                     if (wantStandby < 0) {
@@ -2069,8 +2126,12 @@ export class OsvPlayerElement extends HTMLElement {
                 Math.abs(this._measuredFps - this._measuredVideoFps) >= 6)
                 ? `${this._measuredVideoFps.toFixed(0)}v/${this._measuredFps.toFixed(0)}r fps`
                 : `${this._measuredFps.toFixed(0)} fps`;
+            const trv = this._userState.stabKey === 'travel' ? this.engine.getTravelInfo() : null;
+            const trvTag = trv
+                ? (trv.locked ? ` · TRV ${trv.headingDeg.toFixed(0)}°` : ' · TRV ···')
+                : '';
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${srcTag} · ${gpuTag}${modeTag} · ${fpsTag} · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${srcTag} · ${gpuTag}${modeTag} · ${fpsTag} · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag}${trvTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const gpuDbg = this.renderer?.getDebugGpuState?.() || { avgSyncMs: 0, pendingSyncs: 0, effectiveVideoFps: 60 };
@@ -2103,6 +2164,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div><span>Audio</span><b>${info.audioCodec || 'None'} (${info.audioSampleRate || 0} Hz)</b></div>
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>
+                    ${trv ? `<div><span>Travel Heading</span><b>${trv.locked ? `${trv.headingDeg.toFixed(1)}° (conf ${(trv.confidence * 100).toFixed(0)}%, flow ${trv.flowAmp.toFixed(1)}px)` : 'Tracking motion...'}</b></div>` : ''}
                     <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}${dbg.netMbps >= 1 ? ` · ${dbg.netMbps.toFixed(0)} Mbps` : ''}</b></div>
                     <div><span>RAM Cache</span><b>${formatBytes(this.source?.cachedBytes || 0)} / ${formatBytes(this.source?.maxCacheBytes || 0)}</b></div>
                     ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}${this.timeline.totalLrfSizeBytes > 0 ? ` / LRF ${formatBytes(this.timeline.totalLrfSizeBytes)}` : ''}</b></div>` : ''}

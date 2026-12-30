@@ -17,7 +17,8 @@ void PlayerEngine::reset(uint64_t total_file_size) noexcept {
     latest_frame_       = FrameMeta{};
     color_cfg_          = ColorPipelineConfig{};
     uniforms_           = GpuUniformBlock{};
-    stab_mode_          = StabMode::HorizonLock;
+    foe_uniforms_       = GpuUniformBlock{};
+    stab_mode_          = StabMode::SmoothFollow;
     cal_slot_req_       = CalibrationSlot::Auto;
     lens_guard_override_ = -1;
     color_in_override_   = -1;
@@ -193,9 +194,90 @@ bool PlayerEngine::ingest_djmd_sample(uint32_t sample_idx, ByteSpan payload) noe
         uint64_t dur_us = v0 && sample_idx < v0->samples.size()
                               ? v0->sample_dur_us(sample_idx)
                               : timeline_.info().frame_duration_us;
-        stabilizer_.ingest_frame_meta(pts_us, dur_us, s.frame);
+        stabilizer_.ingest_frame_meta(pts_us, dur_us, s.frame, clip_meta_.imu_sampling_rate);
     }
     return true;
+}
+
+const GpuUniformBlock& PlayerEngine::pack_foe_uniforms(uint64_t video_time_us,
+                                                       uint32_t strip_w,
+                                                       uint32_t strip_h) noexcept {
+    double vw = strip_w > 0 ? static_cast<double>(strip_w) : 256.0;
+    double vh = strip_h > 0 ? static_cast<double>(strip_h) : 128.0;
+
+    // Pure IMU world -> body derotation (NO user camera offset):
+    // Equirectangular pixel lon = (u - 0.5) * 2*pi maps directly to world azimuth!
+    Mat3 r_bw = stabilizer_.compute_world_to_body(video_time_us);
+
+    bool lens_guard_active = (lens_guard_override_ == 1) ||
+                             (lens_guard_override_ < 0 &&
+                              summary_.extri_lens_mode == ExtriLensMode::LensGuards);
+
+    auto set_vec4 = [&](size_t idx, float a, float b, float c, float d) {
+        foe_uniforms_.f[idx * 4 + 0] = a;
+        foe_uniforms_.f[idx * 4 + 1] = b;
+        foe_uniforms_.f[idx * 4 + 2] = c;
+        foe_uniforms_.f[idx * 4 + 3] = d;
+    };
+    auto set_mat3 = [&](size_t start_idx, const Mat3& M) {
+        set_vec4(start_idx + 0, static_cast<float>(M.m[0]), static_cast<float>(M.m[1]), static_cast<float>(M.m[2]), 0.0f);
+        set_vec4(start_idx + 1, static_cast<float>(M.m[3]), static_cast<float>(M.m[4]), static_cast<float>(M.m[5]), 0.0f);
+        set_vec4(start_idx + 2, static_cast<float>(M.m[6]), static_cast<float>(M.m[7]), static_cast<float>(M.m[8]), 0.0f);
+    };
+
+    // u[0]: view_params
+    set_vec4(0, static_cast<float>(vw), static_cast<float>(vh), 1.0f, 0.0f);
+    // u[1]: Equirect360 (1), active video layout, Normal (0), Passthrough (3) for speed & linear contrast
+    set_vec4(1,
+             static_cast<float>(static_cast<uint32_t>(ProjectionMode::Equirect360)),
+             static_cast<float>(static_cast<uint32_t>(summary_.layout)),
+             0.0f,
+             static_cast<float>(static_cast<uint32_t>(ColorOutputMode::Passthrough)));
+    // u[2]: stitch_params
+    set_vec4(2,
+             static_cast<float>(theta_max_rad_),
+             static_cast<float>(feather_rad_),
+             lens_guard_active ? 1.0f : 0.0f,
+             static_cast<float>(seam_bias_rad_));
+    // u[3]: neutral grade
+    set_vec4(3, 1.0f, 1.0f, 1.0f, 1.0f);
+
+    // u[4..12]: R_bw, R_lens0, R_lens1
+    set_mat3(4, r_bw);
+    set_mat3(7, lens0_.r_lens);
+    set_mat3(10, lens1_.r_lens);
+
+    // u[13..18]: Kannala-Brandt intrinsics for lens 0 & lens 1
+    set_vec4(13,
+             static_cast<float>(lens0_.fx / lens0_.stream_w),
+             static_cast<float>(lens0_.fy / lens0_.stream_h),
+             static_cast<float>(lens0_.cx / lens0_.stream_w),
+             static_cast<float>(lens0_.cy / lens0_.stream_h));
+    set_vec4(14,
+             static_cast<float>(lens0_.k[0]), static_cast<float>(lens0_.k[1]),
+             static_cast<float>(lens0_.k[2]), static_cast<float>(lens0_.k[3]));
+    set_vec4(15,
+             static_cast<float>(lens0_.k[4]), static_cast<float>(lens0_.p[0]),
+             static_cast<float>(lens0_.p[1]), static_cast<float>(lens0_.stream_w / lens0_.stream_h));
+
+    set_vec4(16,
+             static_cast<float>(lens1_.fx / lens1_.stream_w),
+             static_cast<float>(lens1_.fy / lens1_.stream_h),
+             static_cast<float>(lens1_.cx / lens1_.stream_w),
+             static_cast<float>(lens1_.cy / lens1_.stream_h));
+    set_vec4(17,
+             static_cast<float>(lens1_.k[0]), static_cast<float>(lens1_.k[1]),
+             static_cast<float>(lens1_.k[2]), static_cast<float>(lens1_.k[3]));
+    set_vec4(18,
+             static_cast<float>(lens1_.k[4]), static_cast<float>(lens1_.p[0]),
+             static_cast<float>(lens1_.p[1]), static_cast<float>(lens1_.stream_w / lens1_.stream_h));
+
+    set_vec4(19, 0.0f, 0.0f, 0.0f, 0.0f);
+    set_vec4(20, 0.0f, 0.0f, 0.0f, 1.0f);
+    set_mat3(21, Mat3::identity());
+    set_vec4(24, 0.0f, 0.0f, 203.0f, static_cast<float>(static_cast<double>(video_time_us) * 1e-6));
+
+    return foe_uniforms_;
 }
 
 const GpuUniformBlock& PlayerEngine::update_render_uniforms(double dt_sec, uint64_t video_time_us,
@@ -209,7 +291,7 @@ const GpuUniformBlock& PlayerEngine::update_render_uniforms(double dt_sec, uint6
     const CameraState& cs = camera_.state();
     double focal_px = eye_offset_focal_px(vw, cs.hfov_deg, cs.eye_offset);
 
-    Mat3 r_body_base = stabilizer_.compute_body_from_view_base(video_time_us, stab_mode_);
+    Mat3 r_body_base = stabilizer_.compute_body_from_view_base(video_time_us, stab_mode_, dt_sec);
     Mat3 r_view      = camera_.rotation_matrix();
     Mat3 r_total     = r_body_base * r_view;
 

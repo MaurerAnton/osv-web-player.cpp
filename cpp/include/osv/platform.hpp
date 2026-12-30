@@ -209,6 +209,18 @@ public:
         return true;
     }
 
+    void erase_prefix(size_t count) noexcept {
+        static_assert(__is_trivially_copyable(T), "erase_prefix requires trivially copyable T");
+        if (count == 0) return;
+        if (count >= size_) {
+            size_ = 0;
+            return;
+        }
+        size_t remain = size_ - count;
+        mem_move(data_, data_ + count, remain * sizeof(T));
+        size_ = remain;
+    }
+
     T*       data() noexcept { return data_; }
     const T* data() const noexcept { return data_; }
     size_t   size() const noexcept { return size_; }

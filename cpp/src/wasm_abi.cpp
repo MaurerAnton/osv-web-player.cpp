@@ -316,3 +316,36 @@ OSV_EXPORT uint32_t osv_engine_get_camera_info(void* handle, OsvCameraInfo* out)
     out->wb_kelvin   = eng->latest_frame_meta().white_balance_k;
     return 1;
 }
+
+OSV_EXPORT void osv_engine_on_seek(void* handle, double target_us) {
+    if (auto* eng = as_engine(handle)) {
+        eng->on_seek(target_us > 0.0 ? static_cast<uint64_t>(target_us) : 0ull);
+    }
+}
+
+OSV_EXPORT const float* osv_engine_get_foe_uniforms(void* handle, double video_time_us,
+                                                    uint32_t strip_w, uint32_t strip_h) {
+    auto* eng = as_engine(handle);
+    if (!eng) return nullptr;
+    uint64_t t_us = video_time_us > 0.0 ? static_cast<uint64_t>(video_time_us) : 0ull;
+    return eng->pack_foe_uniforms(t_us, strip_w, strip_h).f;
+}
+
+OSV_EXPORT uint32_t osv_engine_ingest_foe_strip(void* handle, double pts_us,
+                                                const uint8_t* luma_ptr, uint32_t w, uint32_t h) {
+    auto* eng = as_engine(handle);
+    if (!eng || !luma_ptr) return 0;
+    uint64_t t_us = pts_us > 0.0 ? static_cast<uint64_t>(pts_us) : 0ull;
+    return eng->ingest_foe_strip(t_us, luma_ptr, w, h) ? 1u : 0u;
+}
+
+OSV_EXPORT uint32_t osv_engine_get_travel_info(void* handle, float* out_heading_deg,
+                                               float* out_confidence, float* out_flow_amp) {
+    auto* eng = as_engine(handle);
+    if (!eng) return 0;
+    const auto& s = eng->stabilizer();
+    if (out_heading_deg) *out_heading_deg = static_cast<float>(s.travel_heading_deg());
+    if (out_confidence)  *out_confidence  = s.travel_confidence();
+    if (out_flow_amp)    *out_flow_amp    = s.travel_flow_amp();
+    return s.has_travel_lock() ? 1u : 0u;
+}

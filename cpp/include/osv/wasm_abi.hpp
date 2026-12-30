@@ -126,3 +126,12 @@ OSV_EXPORT void osv_engine_set_debug_flags(void* handle, uint32_t seam_overlay, 
 OSV_EXPORT const float* osv_engine_update_uniforms(void* handle, float dt_sec, double video_time_us,
                                                    uint32_t vp_w, uint32_t vp_h);
 OSV_EXPORT uint32_t osv_engine_get_camera_info(void* handle, OsvCameraInfo* out);
+
+// Seek notification & 360° Focus-of-Expansion (Follow Travel) tracking
+OSV_EXPORT void osv_engine_on_seek(void* handle, double target_us);
+OSV_EXPORT const float* osv_engine_get_foe_uniforms(void* handle, double video_time_us,
+                                                    uint32_t strip_w, uint32_t strip_h);
+OSV_EXPORT uint32_t osv_engine_ingest_foe_strip(void* handle, double pts_us,
+                                                const uint8_t* luma_ptr, uint32_t w, uint32_t h);
+OSV_EXPORT uint32_t osv_engine_get_travel_info(void* handle, float* out_heading_deg,
+                                               float* out_confidence, float* out_flow_amp);

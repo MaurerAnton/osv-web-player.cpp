@@ -71,6 +71,18 @@ public:
     // Ingest a per-frame djmd sample (called as streaming chunks arrive)
     bool ingest_djmd_sample(uint32_t sample_idx, ByteSpan payload) noexcept;
 
+    // Notify engine of a timeline seek (resets FOE strip baseline & out-of-window IMU buffer)
+    void on_seek(uint64_t target_us) noexcept { stabilizer_.on_seek(target_us); }
+
+    // Pack an IMU-derotated world-aligned equirectangular uniform block for the FOE strip pass
+    const GpuUniformBlock& pack_foe_uniforms(uint64_t video_time_us,
+                                             uint32_t strip_w, uint32_t strip_h) noexcept;
+
+    // Feed a world-aligned horizon grayscale strip (w x h) to the 360° FOE direction-of-travel tracker
+    bool ingest_foe_strip(uint64_t pts_us, const uint8_t* luma, uint32_t w, uint32_t h) noexcept {
+        return stabilizer_.ingest_foe_strip(pts_us, luma, w, h);
+    }
+
     // User-facing playback controls
     void set_stabilization_mode(StabMode mode) noexcept { stab_mode_ = mode; }
     void set_calibration_slot(CalibrationSlot slot) noexcept;
@@ -124,8 +136,9 @@ private:
     ScaledLensModel     lens1_{};
     ColorPipelineConfig color_cfg_{};
     GpuUniformBlock     uniforms_{};
+    GpuUniformBlock     foe_uniforms_{};
 
-    StabMode            stab_mode_          = StabMode::HorizonLock;
+    StabMode            stab_mode_          = StabMode::SmoothFollow;
     CalibrationSlot     cal_slot_req_       = CalibrationSlot::Auto;
     int32_t             lens_guard_override_ = -1; // -1 = auto from extri_lens_mode
     int32_t             color_in_override_   = -1; // -1 = auto from StreamMeta.color_mode

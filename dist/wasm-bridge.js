@@ -36,6 +36,7 @@ export const OsvStabMode = Object.freeze({
     HORIZON_LOCK: 1,
     FULL_LOCK: 2,
     SMOOTH_FOLLOW: 3,
+    FOLLOW_TRAVEL: 4,
 });
 
 export const OsvColorOutput = Object.freeze({
@@ -89,6 +90,8 @@ export class OsvWasmEngine {
         }
         // Small persistent scratch buffers for struct readbacks (freed on destroy)
         this._scratch = this.ex.osv_wasm_alloc(128);
+        this._foePtr = 0;
+        this._foeCap = 0;
     }
 
     static async create(wasmUrl, totalFileSize) {
@@ -98,6 +101,11 @@ export class OsvWasmEngine {
     }
 
     destroy() {
+        if (this._foePtr) {
+            this.ex.osv_wasm_free(this._foePtr);
+            this._foePtr = 0;
+            this._foeCap = 0;
+        }
         if (this._scratch) {
             this.ex.osv_wasm_free(this._scratch);
             this._scratch = 0;
@@ -304,6 +312,53 @@ export class OsvWasmEngine {
     updateUniforms(dtSec, videoTimeUs, vpW, vpH) {
         const ptr = this.ex.osv_engine_update_uniforms(this.handle, dtSec, videoTimeUs, vpW, vpH);
         return new Float32Array(this.memory.buffer, ptr, 100);
+    }
+
+    onSeek(targetUs) {
+        if (this.ex.osv_engine_on_seek) {
+            this.ex.osv_engine_on_seek(this.handle, targetUs);
+        }
+    }
+
+    /**
+     * Return zero-copy Float32Array(100) uniform block for IMU-derotated 360° FOE horizon capture.
+     */
+    getFoeUniforms(videoTimeUs, stripW = 256, stripH = 128) {
+        if (!this.ex.osv_engine_get_foe_uniforms) return null;
+        const ptr = this.ex.osv_engine_get_foe_uniforms(this.handle, videoTimeUs, stripW, stripH);
+        return ptr ? new Float32Array(this.memory.buffer, ptr, 100) : null;
+    }
+
+    /**
+     * Feed a world-aligned grayscale horizon strip (w x h) into the C++ FOE travel-heading solver.
+     */
+    ingestFoeStrip(ptsUs, lumaBytes, w, h) {
+        if (!this.ex.osv_engine_ingest_foe_strip || !lumaBytes) return false;
+        const need = lumaBytes.byteLength;
+        if (need > this._foeCap) {
+            if (this._foePtr) this.ex.osv_wasm_free(this._foePtr);
+            this._foePtr = this.ex.osv_wasm_alloc(need);
+            this._foeCap = this._foePtr ? need : 0;
+        }
+        if (!this._foePtr) return false;
+        new Uint8Array(this.memory.buffer, this._foePtr, need).set(lumaBytes);
+        return this.ex.osv_engine_ingest_foe_strip(this.handle, ptsUs, this._foePtr, w, h) === 1;
+    }
+
+    getTravelInfo() {
+        if (!this.ex.osv_engine_get_travel_info) {
+            return { locked: false, headingDeg: 0, confidence: 0, flowAmp: 0 };
+        }
+        const locked = this.ex.osv_engine_get_travel_info(
+            this.handle, this._scratch, this._scratch + 4, this._scratch + 8
+        ) === 1;
+        const dv = new DataView(this.memory.buffer, this._scratch, 12);
+        return {
+            locked,
+            headingDeg: dv.getFloat32(0, true),
+            confidence: dv.getFloat32(4, true),
+            flowAmp: dv.getFloat32(8, true),
+        };
     }
 
     getCameraInfo() {

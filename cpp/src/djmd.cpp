@@ -475,8 +475,11 @@ void decode_frame_imu(ByteSpan span, FrameMeta& fm) noexcept {
             pb::Reader ir(f.bytes);
             pb::Field inf;
             while (ir.read_next(inf)) {
-                if (inf.field_number == 1 && inf.wire_type == pb::WireType::Bytes) {
+                if (inf.wire_type != pb::WireType::Bytes) continue;
+                if (inf.field_number == 1) {
                     decode_device_attitude(inf.bytes, fm.imu_batch);
+                } else if (inf.field_number == 2) {
+                    decode_device_attitude(inf.bytes, fm.prev_imu_batch);
                 }
             }
         } else if (f.field_number == 4 && fm.imu_batch.count == 0) {

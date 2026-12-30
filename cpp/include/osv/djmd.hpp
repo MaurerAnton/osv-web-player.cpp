@@ -149,6 +149,7 @@ struct FrameMeta {
     Vec3          camera_acc{};
     bool          has_acc           = false;
     AttitudeBatch imu_batch{};
+    AttitudeBatch prev_imu_batch{};
 };
 
 struct DjmdSample {

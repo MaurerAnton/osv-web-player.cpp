@@ -57,6 +57,7 @@ export class OsvDecoderPipeline {
         this._clockMediaOriginUs = 0;
         this._lastClockTickMs = 0;
         this._endedFired = false;
+        this.engine.onSeek?.(clampedUs);
 
         // WebCodecs decoders & strictly VRAM-bounded frame queues
         // CRITICAL for Intel Xe / VA-API & integrated GPUs:
@@ -187,15 +188,17 @@ export class OsvDecoderPipeline {
     }
 
     /**
-     * Detach active VideoFrames preserving lens slot identity (0 vs 1) for async
-     * off-main-thread createImageBitmap ownership transfer.
+     * Detach active VideoFrames preserving lens slot identity (0 vs 1) and exact presentation
+     * timestamps for phase-locked async off-main-thread createImageBitmap ownership transfer.
      */
     takeActiveFramesBySlot() {
         const frame0 = this.activeFrame0;
         const frame1 = this.isDual ? this.activeFrame1 : null;
+        const pts0 = frame0 ? this._frameTs(frame0) : -1;
+        const pts1 = frame1 ? this._frameTs(frame1) : -1;
         this.activeFrame0 = null;
         this.activeFrame1 = null;
-        return { frame0, frame1 };
+        return { frame0, frame1, pts0, pts1 };
     }
 
     /**
@@ -931,6 +934,7 @@ export class OsvDecoderPipeline {
         if (this.playing) return;
         this.playing = true;
         this._endedFired = false;
+        this.engine.onSeek?.(clampedUs);
         const nowMs = performance.now();
         this._lastProgressPerfMs = nowMs;
         this._clockMediaOriginUs = this.currentTimeUs;
@@ -1046,6 +1050,7 @@ export class OsvDecoderPipeline {
         this._clockPerfOrigin = nowMs;
         this._lastClockTickMs = nowMs;
         this._endedFired = false;
+        this.engine.onSeek?.(clampedUs);
 
         if (this.mode === 'mse') {
             const sec = clampedUs * 1e-6;
@@ -1338,6 +1343,24 @@ export class OsvDecoderPipeline {
             const buf = await this.source.read(plan.offset, plan.length, signal);
             if (this._disposed || epoch !== this._seekEpoch) return;
 
+            // Eagerly ingest all DJMD 1 kHz IMU telemetry in this GOP chunk immediately on arrival
+            // so the C++ stabilizer always has +0.5..1.0s of future IMU lookahead for zero-phase
+            // bidirectional Gaussian yaw smoothing!
+            let djmdIngested = false;
+            if (this.hasDjmd) {
+                const maxDj = Math.min(startIdx + batch, this.clipInfo.totalDjmdSamples);
+                for (let idx = startIdx; idx < maxDj; idx++) {
+                    const ds = this.engine.getSample(3, idx);
+                    if (ds && ds.size > 0 &&
+                        ds.offset >= plan.offset &&
+                        (ds.offset + ds.size) <= (plan.offset + buf.byteLength)) {
+                        const rel = ds.offset - plan.offset;
+                        this.engine.ingestDjmd(idx, buf.subarray(rel, rel + ds.size));
+                    }
+                }
+                djmdIngested = true;
+            }
+
             this._activeChunk = {
                 startIdx,
                 endIdx: startIdx + batch,
@@ -1345,6 +1368,7 @@ export class OsvDecoderPipeline {
                 buf,
                 audioStart: plan.audioStart,
                 audioCount: plan.audioCount,
+                djmdIngested,
             };
             // Reset decoder stall timer whenever fresh bytes arrive so slow network
             // downloads never trigger false hardware-decoder recoveries.
@@ -1427,7 +1451,7 @@ export class OsvDecoderPipeline {
 
             const idx = this.nextSampleIdx;
 
-            if (this.hasDjmd && idx < this.clipInfo.totalDjmdSamples) {
+            if (this.hasDjmd && !chunk.djmdIngested && idx < this.clipInfo.totalDjmdSamples) {
                 const ds = this.engine.getSample(3, idx);
                 const db = sliceFor(ds);
                 if (db) this.engine.ingestDjmd(idx, db);
@@ -1624,6 +1648,9 @@ export class OsvDecoderPipeline {
                 frame1: this.isDual
                     ? (this.mseVideo1 && this.mseVideo1.readyState >= 2 ? this.mseVideo1 : null)
                     : null,
+                pts0: -1,
+                pts1: -1,
+                framePtsUs: timeUs,
                 timeUs,
                 changed: true,
             };
@@ -1656,9 +1683,16 @@ export class OsvDecoderPipeline {
             this._pumpNetworkPrefetch();
         }
 
+        const pts0 = this.activeFrame0 ? this._frameTs(this.activeFrame0) : -1;
+        const pts1 = (this.isDual && this.activeFrame1) ? this._frameTs(this.activeFrame1) : -1;
+        const framePtsUs = pts0 >= 0 ? pts0 : (pts1 >= 0 ? pts1 : (this.activePtsUs >= 0 ? this.activePtsUs : timeUs));
+
         return {
             frame0: this.activeFrame0,
             frame1: this.isDual ? this.activeFrame1 : null,
+            pts0,
+            pts1,
+            framePtsUs,
             timeUs,
             changed,
         };
