@@ -1,0 +1,29 @@
+# Build outputs & native binaries
+build/
+build-native/
+build-wasm/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+
+# Local large test media (keep lightweight web/demo/sample_osmo360ii_10bit.osv tracked)
+*.OSV
+!web/demo/sample_osmo360ii_10bit.osv
+*.LRF
+*.mp4
+*.hevc
+*.h265
+*.aac
+*.yuv
+*.raw
+/tmp/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+compile_commands.json

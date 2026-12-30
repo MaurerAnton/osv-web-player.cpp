@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang lld ffmpeg
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build native C++23 core, tools & run C++ unit tests
+        run: |
+          cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-native
+          ./build-native/osv_tests
+
+      - name: Compile freestanding C++23 core to WebAssembly
+        run: |
+          chmod +x scripts/build-wasm.sh scripts/build-demo-osv.sh
+          ./scripts/build-wasm.sh
+
+      - name: Validate JS modules & run Node.js WASM end-to-end tests
+        run: |
+          for f in web/src/*.js dist/*.js scripts/serve-demo.mjs tests/test_wasm.mjs; do
+            node --check "$f"
+          done
+          node tests/test_wasm.mjs

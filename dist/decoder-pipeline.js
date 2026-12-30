@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Anton Maurer
+//
+// Dual-stream 10-bit HEVC WebCodecs decoder pipeline + AAC audio clock sync
+// + automatic MSE fMP4 fallback driven by the C++ WASM demuxer.
+
+import { OsvLayout } from './wasm-bridge.js';
+
+export class OsvDecoderPipeline {
+    /**
+     * @param {import('./wasm-bridge.js').OsvWasmEngine} engine
+     * @param {import('./range-source.js').HttpRangeSource | import('./range-source.js').FileByteSource} source
+     * @param {object} clipInfo
+     * @param {object} callbacks
+     */
+    constructor(engine, source, clipInfo, callbacks = {}) {
+        this.engine = engine;
+        this.source = source;
+        this.clipInfo = clipInfo;
+        this.cb = callbacks;
+
+        this.isDual = clipInfo.layout === OsvLayout.DUAL_TRACK_OSV;
+        this.hasAudio = clipInfo.totalAudioSamples > 0 && Boolean(clipInfo.audioCodec);
+        this.hasDjmd = clipInfo.totalDjmdSamples > 0;
+
+        this.mode = 'webcodecs'; // 'webcodecs' | 'mse'
+        this.hwAccelLabel = 'WebCodecs HW';
+
+        // Playback clock state
+        this.playing = false;
+        this.loop = true;
+        this.playbackRate = 1.0;
+        this.currentTimeUs = 0;
+        this.durationUs = Math.max(clipInfo.durationUs, 1);
+        this._clockPerfOrigin = 0;
+        this._clockMediaOriginUs = 0;
+
+        // WebCodecs decoders & paired frame queues
+        this.dec0 = null;
+        this.dec1 = null;
+        this.audioDec = null;
+        /** @type {VideoFrame[]} */
+        this.queue0 = [];
+        /** @type {VideoFrame[]} */
+        this.queue1 = [];
+        /** @type {VideoFrame | null} */
+        this.activeFrame0 = null;
+        /** @type {VideoFrame | null} */
+        this.activeFrame1 = null;
+        this.activePtsUs = -1;
+
+        // Streaming feeder state
+        this.nextSampleIdx = 0;
+        this.nextAudioIdx = 0;
+        this.gopBatchSize = Math.max(15, Math.min(60, Math.round(clipInfo.nominalFps || 30)));
+        this.maxQueueDepth = clipInfo.videoWidth >= 3000 ? 6 : 12;
+        this._feeding = false;
+        this._seekEpoch = 0;
+        this._abort = null;
+        this._disposed = false;
+        this._skipBeforeUs = 0;
+        this._loopSeeking = false;
+
+        // Web Audio scheduler
+        this.audioCtx = null;
+        this.gainNode = null;
+        this.muted = true; // Autoplay-safe default; user can unmute anytime
+        this.volume = 0.85;
+        this._nextAudioPlayTime = 0;
+        this._activeAudioNodes = new Set();
+
+        // MSE fallback elements
+        this.mseVideo0 = null;
+        this.mseVideo1 = null;
+        this.mseUrls = [];
+        this.mseAudio = null;
+
+        // Stats
+        this.decodedFrames = 0;
+        this.droppedFrames = 0;
+    }
+
+    async init() {
+        const canWebCodecs = typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined';
+        if (canWebCodecs) {
+            const ok = await this._tryInitWebCodecs();
+            if (ok) {
+                this.mode = 'webcodecs';
+                await this.seek(0);
+                return;
+            }
+        }
+
+        // Fallback to C++ fMP4 remux + MSE <video> if browser lacks WebCodecs HEVC Main 10
+        if (typeof MediaSource !== 'undefined') {
+            const ok = await this._tryInitMseFallback();
+            if (ok) {
+                this.mode = 'mse';
+                this.hwAccelLabel = 'MSE fMP4 Fallback';
+                return;
+            }
+        }
+
+        throw new Error(
+            `Browser cannot decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} via WebCodecs or MSE. ` +
+            'Use a browser with hardware HEVC Main 10 support (Chrome/Edge/Safari) or attach an .LRF proxy.'
+        );
+    }
+
+    async _tryInitWebCodecs() {
+        const desc0 = this.engine.getCodecConfig(0);
+        const desc1 = this.isDual ? this.engine.getCodecConfig(1) : null;
+        const baseCfg0 = {
+            codec: this.clipInfo.video0Codec,
+            codedWidth: this.clipInfo.videoWidth,
+            codedHeight: this.clipInfo.videoHeight,
+            optimizeForLatency: false,
+        };
+        if (desc0 && desc0.byteLength > 0) baseCfg0.description = desc0;
+
+        let chosenAccel = 'prefer-hardware';
+        let support = await VideoDecoder.isConfigSupported({ ...baseCfg0, hardwareAcceleration: 'prefer-hardware' });
+        if (!support.supported) {
+            support = await VideoDecoder.isConfigSupported({ ...baseCfg0, hardwareAcceleration: 'no-preference' });
+            chosenAccel = 'no-preference';
+        }
+        if (!support.supported) {
+            return false;
+        }
+        this.hwAccelLabel = chosenAccel === 'prefer-hardware'
+            ? `WebCodecs HW (${this.clipInfo.bitDepth}-bit)`
+            : `WebCodecs (${this.clipInfo.bitDepth}-bit)`;
+
+        this._cfg0 = { ...baseCfg0, hardwareAcceleration: chosenAccel };
+        if (this.isDual) {
+            this._cfg1 = {
+                codec: this.clipInfo.video1Codec || this.clipInfo.video0Codec,
+                codedWidth: this.clipInfo.videoWidth,
+                codedHeight: this.clipInfo.videoHeight,
+                hardwareAcceleration: chosenAccel,
+                optimizeForLatency: false,
+            };
+            if (desc1 && desc1.byteLength > 0) this._cfg1.description = desc1;
+        }
+
+        this._createDecoders();
+        return true;
+    }
+
+    _createDecoders() {
+        this._closeDecoders();
+
+        const epoch = this._seekEpoch;
+        this.dec0 = new VideoDecoder({
+            output: (frame) => {
+                if (this._disposed || epoch !== this._seekEpoch) {
+                    frame.close();
+                    return;
+                }
+                if (frame.timestamp + 2000 < this._skipBeforeUs) {
+                    frame.close();
+                    return;
+                }
+                this.decodedFrames++;
+                this.queue0.push(frame);
+                this._trimQueue(this.queue0, this.maxQueueDepth + 8);
+            },
+            error: (err) => {
+                if (!this._disposed) this.cb.onError?.(err);
+            },
+        });
+        this.dec0.configure(this._cfg0);
+
+        if (this.isDual) {
+            this.dec1 = new VideoDecoder({
+                output: (frame) => {
+                    if (this._disposed || epoch !== this._seekEpoch) {
+                        frame.close();
+                        return;
+                    }
+                    if (frame.timestamp + 2000 < this._skipBeforeUs) {
+                        frame.close();
+                        return;
+                    }
+                    this.queue1.push(frame);
+                    this._trimQueue(this.queue1, this.maxQueueDepth + 8);
+                },
+                error: (err) => {
+                    if (!this._disposed) this.cb.onError?.(err);
+                },
+            });
+            this.dec1.configure(this._cfg1);
+        }
+
+        if (this.hasAudio && typeof AudioDecoder !== 'undefined') {
+            const asc = this.engine.getCodecConfig(2);
+            const aCfg = {
+                codec: this.clipInfo.audioCodec,
+                numberOfChannels: this.clipInfo.audioChannels || 2,
+                sampleRate: this.clipInfo.audioSampleRate || 48000,
+            };
+            if (asc && asc.byteLength > 0) aCfg.description = asc;
+            this.audioDec = new AudioDecoder({
+                output: (audioData) => {
+                    if (this._disposed || epoch !== this._seekEpoch) {
+                        audioData.close();
+                        return;
+                    }
+                    this._scheduleAudioData(audioData);
+                },
+                error: () => {
+                    // Non-fatal: keep video playing silently if audio decode fails
+                },
+            });
+            try {
+                this.audioDec.configure(aCfg);
+            } catch {
+                this.audioDec = null;
+            }
+        }
+    }
+
+    _trimQueue(q, limit) {
+        while (q.length > limit) {
+            const old = q.shift();
+            old.close();
+            this.droppedFrames++;
+        }
+    }
+
+    _clearQueues() {
+        while (this.queue0.length) this.queue0.shift().close();
+        while (this.queue1.length) this.queue1.shift().close();
+    }
+
+    _closeDecoders() {
+        try { if (this.dec0 && this.dec0.state !== 'closed') this.dec0.close(); } catch {}
+        try { if (this.dec1 && this.dec1.state !== 'closed') this.dec1.close(); } catch {}
+        try { if (this.audioDec && this.audioDec.state !== 'closed') this.audioDec.close(); } catch {}
+        this.dec0 = null;
+        this.dec1 = null;
+        this.audioDec = null;
+    }
+
+    _ensureAudioContext() {
+        if (!this.audioCtx && typeof AudioContext !== 'undefined') {
+            this.audioCtx = new AudioContext({ sampleRate: this.clipInfo.audioSampleRate || 48000 });
+            this.gainNode = this.audioCtx.createGain();
+            this.gainNode.gain.value = this.muted ? 0 : this.volume;
+            this.gainNode.connect(this.audioCtx.destination);
+        }
+        if (this.audioCtx && this.audioCtx.state === 'suspended' && this.playing && !this.muted) {
+            this.audioCtx.resume().catch(() => {});
+        }
+    }
+
+    _stopScheduledAudio() {
+        for (const node of this._activeAudioNodes) {
+            try { node.stop(); } catch {}
+        }
+        this._activeAudioNodes.clear();
+        if (this.audioCtx) {
+            this._nextAudioPlayTime = this.audioCtx.currentTime;
+        }
+    }
+
+    _scheduleAudioData(audioData) {
+        try {
+            if (!this.playing || this.muted) {
+                audioData.close();
+                return;
+            }
+            this._ensureAudioContext();
+            if (!this.audioCtx || this.audioCtx.state !== 'running') {
+                audioData.close();
+                return;
+            }
+
+            const numCh = audioData.numberOfChannels;
+            const numFrames = audioData.numberOfFrames;
+            const sr = audioData.sampleRate;
+            const buf = this.audioCtx.createBuffer(numCh, numFrames, sr);
+            const planar = audioData.format && audioData.format.endsWith('-planar');
+            if (planar) {
+                for (let ch = 0; ch < numCh; ch++) {
+                    const dst = buf.getChannelData(ch);
+                    audioData.copyTo(dst, { planeIndex: ch, format: 'f32-planar' });
+                }
+            } else {
+                const interleaved = new Float32Array(numFrames * numCh);
+                audioData.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
+                for (let ch = 0; ch < numCh; ch++) {
+                    const dst = buf.getChannelData(ch);
+                    for (let i = 0; i < numFrames; i++) {
+                        dst[i] = interleaved[i * numCh + ch];
+                    }
+                }
+            }
+
+            const src = this.audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.playbackRate.value = this.playbackRate;
+            src.connect(this.gainNode);
+
+            const now = this.audioCtx.currentTime;
+            if (this._nextAudioPlayTime < now - 0.05 || this._nextAudioPlayTime > now + 0.6) {
+                this._nextAudioPlayTime = now + 0.02;
+            }
+            src.start(this._nextAudioPlayTime);
+            this._nextAudioPlayTime += buf.duration / this.playbackRate;
+            this._activeAudioNodes.add(src);
+            src.onended = () => this._activeAudioNodes.delete(src);
+        } catch {
+            // Ignore malformed audio format edge cases
+        } finally {
+            audioData.close();
+        }
+    }
+
+    setMuted(muted) {
+        this.muted = Boolean(muted);
+        if (this.gainNode) {
+            this.gainNode.gain.value = this.muted ? 0 : this.volume;
+        }
+        if (this.mseVideo0) this.mseVideo0.muted = true;
+        if (this.mseAudio) this.mseAudio.muted = this.muted;
+        if (!this.muted && this.playing) this._ensureAudioContext();
+    }
+
+    setVolume(v) {
+        this.volume = Math.max(0, Math.min(1, v));
+        if (this.gainNode && !this.muted) {
+            this.gainNode.gain.value = this.volume;
+        }
+        if (this.mseAudio) this.mseAudio.volume = this.volume;
+    }
+
+    setPlaybackRate(rate) {
+        const nowUs = this.getCurrentTimeUs();
+        this.playbackRate = Math.max(0.25, Math.min(2.0, rate));
+        this._clockMediaOriginUs = nowUs;
+        this._clockPerfOrigin = performance.now();
+        if (this.mseVideo0) this.mseVideo0.playbackRate = this.playbackRate;
+        if (this.mseVideo1) this.mseVideo1.playbackRate = this.playbackRate;
+        if (this.mseAudio) this.mseAudio.playbackRate = this.playbackRate;
+    }
+
+    play() {
+        if (this.playing) return;
+        this.playing = true;
+        this._clockMediaOriginUs = this.currentTimeUs;
+        this._clockPerfOrigin = performance.now();
+        if (this.mode === 'mse') {
+            this.mseVideo0?.play().catch(() => {});
+            this.mseVideo1?.play().catch(() => {});
+            if (this.mseAudio) {
+                this.mseAudio.muted = this.muted;
+                this.mseAudio.play().catch(() => {});
+            }
+        } else {
+            if (!this.muted) this._ensureAudioContext();
+            this._pumpDecoder();
+        }
+    }
+
+    pause() {
+        if (!this.playing) return;
+        this.currentTimeUs = this.getCurrentTimeUs();
+        this.playing = false;
+        this._stopScheduledAudio();
+        if (this.mode === 'mse') {
+            this.mseVideo0?.pause();
+            this.mseVideo1?.pause();
+            this.mseAudio?.pause();
+        }
+    }
+
+    getCurrentTimeUs() {
+        if (this.mode === 'mse' && this.mseVideo0) {
+            return Math.min(this.durationUs, this.mseVideo0.currentTime * 1e6);
+        }
+        if (!this.playing) return this.currentTimeUs;
+        const elapsedMs = (performance.now() - this._clockPerfOrigin) * this.playbackRate;
+        let t = this._clockMediaOriginUs + elapsedMs * 1000;
+        if (t >= this.durationUs) {
+            if (this.loop) {
+                if (!this._loopSeeking) {
+                    this._loopSeeking = true;
+                    this._clockMediaOriginUs = 0;
+                    this._clockPerfOrigin = performance.now();
+                    this.seek(0, true).finally(() => { this._loopSeeking = false; });
+                }
+                return 0;
+            }
+            t = this.durationUs;
+            this.pause();
+        }
+        this.currentTimeUs = t;
+        return t;
+    }
+
+    async seek(targetUs, keepPlaying = this.playing) {
+        const clampedUs = Math.max(0, Math.min(targetUs, Math.max(0, this.durationUs - 1000)));
+        this.currentTimeUs = clampedUs;
+        this._clockMediaOriginUs = clampedUs;
+        this._clockPerfOrigin = performance.now();
+
+        if (this.mode === 'mse') {
+            const sec = clampedUs * 1e-6;
+            if (this.mseVideo0) this.mseVideo0.currentTime = sec;
+            if (this.mseVideo1) this.mseVideo1.currentTime = sec;
+            if (this.mseAudio) this.mseAudio.currentTime = sec;
+            return;
+        }
+
+        // Cancel in-flight fetches and reset decoders to nearest prior IRAP sync sample
+        this._seekEpoch++;
+        if (this._abort) this._abort.abort();
+        this._abort = new AbortController();
+        this._stopScheduledAudio();
+        this._clearQueues();
+        this._feeding = false;
+
+        const targetIdx = this.engine.findSampleAtUs(0, clampedUs);
+        let syncIdx = this.engine.findSyncBefore(0, targetIdx);
+        if (this.isDual) {
+            const sync1 = this.engine.findSyncBefore(1, targetIdx);
+            syncIdx = Math.min(syncIdx, sync1);
+        }
+
+        this.nextSampleIdx = syncIdx;
+        this.nextAudioIdx = this.hasAudio ? this.engine.findSampleAtUs(2, clampedUs) : 0;
+        this._skipBeforeUs = Math.max(0, clampedUs - 40000);
+        this._createDecoders();
+        this.playing = keepPlaying;
+
+        await this._pumpDecoder(true);
+    }
+
+    async stepFrame(deltaFrames) {
+        this.pause();
+        const frameDurUs = 1e6 / (this.clipInfo.nominalFps || 30);
+        const nextUs = Math.max(0, Math.min(this.durationUs - frameDurUs, this.currentTimeUs + deltaFrames * frameDurUs));
+        await this.seek(nextUs, false);
+    }
+
+    async _pumpDecoder(waitForFirst = false) {
+        if (this._disposed || this.mode !== 'webcodecs' || this._feeding) return;
+        const total = this.clipInfo.totalVideoSamples;
+        if (this.nextSampleIdx >= total) return;
+
+        // Back-pressure so we never overflow GPU frame buffers on 8K60 streams
+        const pending = this.queue0.length + (this.dec0 ? this.dec0.decodeQueueSize : 0);
+        if (!waitForFirst && pending >= this.maxQueueDepth) return;
+
+        this._feeding = true;
+        const epoch = this._seekEpoch;
+        const signal = this._abort?.signal;
+
+        try {
+            const startIdx = this.nextSampleIdx;
+            const batch = Math.min(this.gopBatchSize, total - startIdx);
+            const plan = this.engine.planGopRange(startIdx, batch);
+            if (!plan || plan.length <= 0) return;
+
+            const buf = await this.source.read(plan.offset, plan.length, signal);
+            if (this._disposed || epoch !== this._seekEpoch) return;
+
+            const sliceFor = (sample) => {
+                if (!sample || sample.size === 0) return null;
+                if (sample.offset < plan.offset || (sample.offset + sample.size) > (plan.offset + buf.byteLength)) {
+                    return null;
+                }
+                const rel = sample.offset - plan.offset;
+                return buf.subarray(rel, rel + sample.size);
+            };
+
+            for (let i = 0; i < batch; i++) {
+                if (this._disposed || epoch !== this._seekEpoch) return;
+                const idx = startIdx + i;
+
+                // 1. Ingest DJI 'djmd' telemetry & 1 kHz IMU attitude into C++ stabilizer
+                if (this.hasDjmd && idx < this.clipInfo.totalDjmdSamples) {
+                    const ds = this.engine.getSample(3, idx);
+                    const db = sliceFor(ds);
+                    if (db) this.engine.ingestDjmd(idx, db);
+                }
+
+                // 2. Feed Lens 0 (slave) HEVC/AVC chunk
+                const s0 = this.engine.getSample(0, idx);
+                const b0 = sliceFor(s0);
+                if (s0 && b0 && this.dec0 && this.dec0.state === 'configured') {
+                    let isKey = s0.isSync;
+                    if (isKey && this.clipInfo.video0Codec.startsWith('hvc')) {
+                        isKey = this.engine.isHevcIrap(0, b0);
+                    }
+                    this.dec0.decode(new EncodedVideoChunk({
+                        type: isKey ? 'key' : 'delta',
+                        timestamp: Math.round(s0.ptsUs),
+                        duration: Math.round(s0.durUs),
+                        data: b0,
+                    }));
+                }
+
+                // 3. Feed Lens 1 (master) HEVC/AVC chunk
+                if (this.isDual && this.dec1 && this.dec1.state === 'configured') {
+                    const s1 = this.engine.getSample(1, idx);
+                    const b1 = sliceFor(s1);
+                    if (s1 && b1) {
+                        let isKey = s1.isSync;
+                        if (isKey && this.clipInfo.video1Codec.startsWith('hvc')) {
+                            isKey = this.engine.isHevcIrap(1, b1);
+                        }
+                        this.dec1.decode(new EncodedVideoChunk({
+                            type: isKey ? 'key' : 'delta',
+                            timestamp: Math.round(s1.ptsUs),
+                            duration: Math.round(s1.durUs),
+                            data: b1,
+                        }));
+                    }
+                }
+            }
+
+            // 4. Feed aligned AAC audio packets
+            if (this.hasAudio && this.audioDec && this.audioDec.state === 'configured' && plan.audioCount > 0) {
+                for (let a = 0; a < plan.audioCount; a++) {
+                    const aIdx = plan.audioStart + a;
+                    if (aIdx < this.nextAudioIdx) continue;
+                    const sa = this.engine.getSample(2, aIdx);
+                    const ba = sliceFor(sa);
+                    if (sa && ba) {
+                        this.audioDec.decode(new EncodedAudioChunk({
+                            type: 'key',
+                            timestamp: Math.round(sa.ptsUs),
+                            duration: Math.round(sa.durUs),
+                            data: ba,
+                        }));
+                        this.nextAudioIdx = aIdx + 1;
+                    }
+                }
+            }
+
+            this.nextSampleIdx = startIdx + batch;
+
+            // Flush at end-of-stream or when seeking while paused so target frame displays immediately
+            if (waitForFirst && !this.playing) {
+                await Promise.all([
+                    this.dec0?.flush().catch(() => {}),
+                    this.dec1?.flush().catch(() => {}),
+                ]);
+                this._advanceDecodedFrames(this.currentTimeUs);
+            } else if (this.nextSampleIdx >= total) {
+                this.dec0?.flush().catch(() => {});
+                this.dec1?.flush().catch(() => {});
+            }
+        } catch (err) {
+            if (err?.name !== 'AbortError' && !this._disposed) {
+                this.cb.onError?.(err);
+            }
+        } finally {
+            this._feeding = false;
+        }
+    }
+
+    /**
+     * Present the synchronized lens frame pair matching current playback clock.
+     * @returns {{ frame0: VideoFrame|HTMLVideoElement|null, frame1: VideoFrame|HTMLVideoElement|null, timeUs: number, changed: boolean }}
+     */
+    acquireFramePair() {
+        const timeUs = this.getCurrentTimeUs();
+
+        if (this.mode === 'mse') {
+            return {
+                frame0: this.mseVideo0 && this.mseVideo0.readyState >= 2 ? this.mseVideo0 : null,
+                frame1: this.isDual
+                    ? (this.mseVideo1 && this.mseVideo1.readyState >= 2 ? this.mseVideo1 : null)
+                    : null,
+                timeUs,
+                changed: true,
+            };
+        }
+
+        const changed = this._advanceDecodedFrames(timeUs);
+
+        // Keep pipeline topped up asynchronously
+        const buffered = this.queue0.length + (this.dec0 ? this.dec0.decodeQueueSize : 0);
+        if (buffered < Math.max(4, Math.floor(this.maxQueueDepth * 0.6)) && !this._feeding) {
+            this._pumpDecoder(false);
+        }
+
+        return {
+            frame0: this.activeFrame0,
+            frame1: this.isDual ? this.activeFrame1 : null,
+            timeUs,
+            changed,
+        };
+    }
+
+    _advanceDecodedFrames(timeUs) {
+        let changed = false;
+        const toleranceUs = 8000;
+
+        while (this.queue0.length > 0) {
+            const cand0 = this.queue0[0];
+            if (this.activeFrame0 && cand0.timestamp > timeUs + toleranceUs) {
+                break;
+            }
+            if (this.isDual) {
+                if (this.queue1.length === 0) break;
+                // Align queue1 to match cand0 timestamp (within 10 ms)
+                while (this.queue1.length > 1 && this.queue1[0].timestamp + 10000 < cand0.timestamp) {
+                    this.queue1.shift().close();
+                }
+                if (this.queue1[0].timestamp > cand0.timestamp + 10000) {
+                    // cand0 is stale relative to queue1; discard cand0
+                    this.queue0.shift().close();
+                    continue;
+                }
+                const f0 = this.queue0.shift();
+                const f1 = this.queue1.shift();
+                if (this.activeFrame0) this.activeFrame0.close();
+                if (this.activeFrame1) this.activeFrame1.close();
+                this.activeFrame0 = f0;
+                this.activeFrame1 = f1;
+                this.activePtsUs = f0.timestamp;
+                changed = true;
+            } else {
+                const f0 = this.queue0.shift();
+                if (this.activeFrame0) this.activeFrame0.close();
+                this.activeFrame0 = f0;
+                this.activePtsUs = f0.timestamp;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    async _tryInitMseFallback() {
+        const mime0 = `video/mp4; codecs="${this.clipInfo.video0Codec}"`;
+        if (!MediaSource.isTypeSupported(mime0)) return false;
+
+        const createMseVideo = async (trackSlot, codecStr) => {
+            const video = document.createElement('video');
+            video.muted = true;
+            video.playsInline = true;
+            video.loop = this.loop;
+            video.preload = 'auto';
+
+            const ms = new MediaSource();
+            const url = URL.createObjectURL(ms);
+            this.mseUrls.push(url);
+            video.src = url;
+
+            await new Promise((resolve, reject) => {
+                ms.addEventListener('sourceopen', resolve, { once: true });
+                ms.addEventListener('error', reject, { once: true });
+            });
+
+            const sb = ms.addSourceBuffer(`video/mp4; codecs="${codecStr}"`);
+            const append = (bytes) => new Promise((res, rej) => {
+                sb.addEventListener('updateend', res, { once: true });
+                sb.addEventListener('error', rej, { once: true });
+                sb.appendBuffer(bytes);
+            });
+
+            const initBytes = this.engine.buildFmp4Init(trackSlot);
+            if (!initBytes) throw new Error('fMP4 init generation failed');
+            await append(initBytes);
+
+            // Stream all GOPs (capped reasonably for MSE fallback)
+            const total = this.engine.sampleCount(trackSlot);
+            const step = Math.max(30, this.gopBatchSize);
+            let seq = 1;
+            for (let start = 0; start < total; start += step) {
+                const cnt = Math.min(step, total - start);
+                const sFirst = this.engine.getSample(trackSlot, start);
+                const sLast = this.engine.getSample(trackSlot, start + cnt - 1);
+                const spanLen = (sLast.offset + sLast.size) - sFirst.offset;
+                const raw = await this.source.read(sFirst.offset, spanLen);
+                const seg = this.engine.buildFmp4Media(trackSlot, seq++, start, cnt, sFirst.offset, raw);
+                if (seg) await append(seg);
+            }
+            ms.endOfStream();
+            return video;
+        };
+
+        try {
+            this.mseVideo0 = await createMseVideo(0, this.clipInfo.video0Codec);
+            if (this.isDual) {
+                this.mseVideo1 = await createMseVideo(1, this.clipInfo.video1Codec || this.clipInfo.video0Codec);
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    dispose() {
+        this._disposed = true;
+        this.playing = false;
+        if (this._abort) this._abort.abort();
+        this._stopScheduledAudio();
+        this._clearQueues();
+        if (this.activeFrame0) { this.activeFrame0.close(); this.activeFrame0 = null; }
+        if (this.activeFrame1) { this.activeFrame1.close(); this.activeFrame1 = null; }
+        this._closeDecoders();
+        if (this.audioCtx) {
+            this.audioCtx.close().catch(() => {});
+            this.audioCtx = null;
+        }
+        for (const u of this.mseUrls) URL.revokeObjectURL(u);
+        this.mseUrls = [];
+    }
+}
