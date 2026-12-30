@@ -57,7 +57,6 @@ export class OsvDecoderPipeline {
         this._clockMediaOriginUs = 0;
         this._lastClockTickMs = 0;
         this._endedFired = false;
-        this.engine.onSeek?.(clampedUs);
 
         // WebCodecs decoders & strictly VRAM-bounded frame queues
         // CRITICAL for Intel Xe / VA-API & integrated GPUs:
@@ -934,7 +933,6 @@ export class OsvDecoderPipeline {
         if (this.playing) return;
         this.playing = true;
         this._endedFired = false;
-        this.engine.onSeek?.(clampedUs);
         const nowMs = performance.now();
         this._lastProgressPerfMs = nowMs;
         this._clockMediaOriginUs = this.currentTimeUs;
