@@ -63,10 +63,9 @@ export class OsvGpuRenderer {
         this._glSyncAge = 0;
         this._retiringFrames = [];
         this.lastVisibleLenses = { v0: true, v1: true };
-        // Auto-adaptive upload path: starts with direct 8K VideoFrame -> GL texImage2D;
-        // if Chromium's Linux VA-API P010->ANGLE path crashes the GPU process once,
-        // automatically switches to a GPU-safe 2048x2048 2D blit canvas (4x less VRAM,
-        // zero P010->ANGLE DMA-BUF interop bugs) + 30fps upload pacing!
+        // Auto-adaptive upload path: start with fast GPU Direct 8K (now paired with
+        // 1-eye standby + GPU-fenced VideoFrame release); auto-switch to fast 1536px
+        // 2D blit if WebGL ever loses context on a driver.
         this.uploadMode = 'direct'; // 'direct' | 'blit'
         this._glLossCount = 0;
         this._lastUploadMs = 0;
@@ -77,17 +76,28 @@ export class OsvGpuRenderer {
     }
 
     setUploadMode(mode) {
-        this.uploadMode = mode === 'blit' ? 'blit' : 'direct';
+        if (mode === 'auto') {
+            this.uploadMode = this._glLossCount >= 1 ? 'blit' : 'direct';
+        } else {
+            this.uploadMode = mode === 'blit' ? 'blit' : 'direct';
+        }
+        if (this.backend === 'webgl2') {
+            this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe Blit' : 'WebGL2 Float32';
+        }
     }
 
     _ensureBlitCanvas(slot) {
-        const res = 2048;
+        const res = 1536;
         if (slot === 0) {
             if (!this._blitCanvas0) {
                 this._blitCanvas0 = typeof OffscreenCanvas !== 'undefined'
                     ? new OffscreenCanvas(res, res)
                     : Object.assign(document.createElement('canvas'), { width: res, height: res });
                 this._blitCtx0 = this._blitCanvas0.getContext('2d', { alpha: false });
+                if (this._blitCtx0) {
+                    this._blitCtx0.imageSmoothingEnabled = true;
+                    this._blitCtx0.imageSmoothingQuality = 'low';
+                }
             }
             return { canvas: this._blitCanvas0, ctx: this._blitCtx0 };
         }
@@ -96,6 +106,10 @@ export class OsvGpuRenderer {
                 ? new OffscreenCanvas(res, res)
                 : Object.assign(document.createElement('canvas'), { width: res, height: res });
             this._blitCtx1 = this._blitCanvas1.getContext('2d', { alpha: false });
+            if (this._blitCtx1) {
+                this._blitCtx1.imageSmoothingEnabled = true;
+                this._blitCtx1.imageSmoothingQuality = 'low';
+            }
         }
         return { canvas: this._blitCanvas1, ctx: this._blitCtx1 };
     }
@@ -438,7 +452,7 @@ export class OsvGpuRenderer {
 
         this.backend = 'webgl2';
         this.hdrActive = false;
-        this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe 4K' : 'WebGL2 Float32';
+        this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe Blit' : 'WebGL2 Float32';
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
@@ -458,7 +472,7 @@ export class OsvGpuRenderer {
                 // so Linux VA-API P010->ANGLE interop cannot crash the GPU process a second time!
                 if (this._glLossCount >= 1) {
                     this.uploadMode = 'blit';
-                    this.backendLabel = 'WebGL2 Safe 4K';
+                    this.backendLabel = 'WebGL2 Safe Blit';
                 }
                 this._flushRetiringFrames();
                 this.cb.onContextLost?.();
@@ -498,7 +512,8 @@ export class OsvGpuRenderer {
 
         const vpW = u[0], vpH = u[1], focalPx = u[2], eyeD = u[3];
         if (focalPx <= 1) return { v0: true, v1: true };
-        const thetaLimit = u[8] + 0.28; // thetaMax + ~16 deg safety margin for fast drags
+        // Effective stitch boundary is 90 deg + feather (~94 deg); add ~4.5 deg margin
+        const thetaLimit = Math.min(u[8], Math.PI * 0.5 + u[9]) + 0.08;
         const asymp = eyeD > 1e-5 ? Math.acos(-eyeD) : (Math.PI * 0.5);
 
         let v0 = false;

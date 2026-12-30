@@ -120,6 +120,7 @@ export class OsvPlayerElement extends HTMLElement {
             muted: true,
             volume: 0.85,
             loop: true,
+            ramBufferMb: 512,
         };
 
         this._rafId = 0;
@@ -153,6 +154,14 @@ export class OsvPlayerElement extends HTMLElement {
         this._userState.presetKey = this.getAttribute('preset') || 'wide';
         this._userState.loop = this.getAttribute('loop') !== 'false';
         this._userState.muted = this.getAttribute('muted') !== 'false';
+        if (typeof window !== 'undefined') {
+            const pBuf = Number(new URLSearchParams(window.location.search).get('buf') || 0);
+            if (pBuf >= 128 && pBuf <= 4096) this._userState.ramBufferMb = pBuf;
+        }
+        const bufSel = this.querySelector('[data-ctrl="ram-buffer"]');
+        if (bufSel && [...bufSel.options].some((o) => Number(o.value) === this._userState.ramBufferMb)) {
+            bufSel.value = String(this._userState.ramBufferMb);
+        }
 
         const hfDataset = this.getAttribute('hf-dataset');
         const src = this.getAttribute('src');
@@ -338,6 +347,23 @@ export class OsvPlayerElement extends HTMLElement {
                                     <option value="auto">Auto (WebGL2 on Linux)</option>
                                     <option value="webgl2">WebGL2 (Safe)</option>
                                     <option value="webgpu">WebGPU (16F HDR)</option>
+                                </select>
+                            </label>
+                            <label class="osv-field-inline">
+                                <span>Texture Upload</span>
+                                <select data-ctrl="upload-mode">
+                                    <option value="auto">Auto (Direct 8K)</option>
+                                    <option value="direct">Direct 8K (3840px)</option>
+                                    <option value="blit">Safe Blit (1536px)</option>
+                                </select>
+                            </label>
+                            <label class="osv-field-inline">
+                                <span>RAM Read-Ahead</span>
+                                <select data-ctrl="ram-buffer">
+                                    <option value="256">256 MiB (~8s)</option>
+                                    <option value="512" selected>512 MiB (~16s)</option>
+                                    <option value="1024">1 GiB (~32s)</option>
+                                    <option value="2048">2 GiB (~64s)</option>
                                 </select>
                             </label>
                             <div class="osv-diag-grid" data-el="diag-grid">No clip loaded.</div>
@@ -560,6 +586,9 @@ export class OsvPlayerElement extends HTMLElement {
 
         // Continuous timeline scrubbing (works seamlessly across concatenated clips!)
         this.$seek.addEventListener('pointerdown', () => { this._isScrubbing = true; });
+        const endScrub = () => { this._isScrubbing = false; };
+        this.$seek.addEventListener('pointerup', endScrub);
+        this.$seek.addEventListener('pointercancel', endScrub);
         const commitSeek = () => {
             this._isScrubbing = false;
             const frac = Number(this.$seek.value) / 10000;
@@ -643,6 +672,19 @@ export class OsvPlayerElement extends HTMLElement {
             if (this.renderer) {
                 this.renderer.switchBackend(el.value).catch((err) => this._showError(err));
             }
+        });
+        bindCtrl('upload-mode', (el) => {
+            if (this.renderer) {
+                this.renderer.setUploadMode(el.value);
+                this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder?.hwAccelLabel || ''}`;
+            }
+        });
+        bindCtrl('ram-buffer', (el) => {
+            const mb = Number(el.value) || 512;
+            this._userState.ramBufferMb = mb;
+            const bytes = mb * 1024 * 1024;
+            if (this.source?.setMaxCacheBytes) this.source.setMaxCacheBytes(bytes);
+            for (const s of this._sourceCache.values()) s.setMaxCacheBytes?.(bytes);
         });
 
         this.$stage.addEventListener('keydown', (e) => {
@@ -734,7 +776,7 @@ export class OsvPlayerElement extends HTMLElement {
         this.$scrubberTicks.innerHTML = '';
 
         await this._ensureRenderer();
-        const src = new HttpRangeSource(url);
+        const src = new HttpRangeSource(url, { maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024 });
         const slot = await this._buildClipSlot(src, url, 0, null, token);
         if (!slot || token !== this._loadToken) return;
         this._installActiveSlot(slot, 0, this.hasAttribute('autoplay'));
@@ -786,7 +828,11 @@ export class OsvPlayerElement extends HTMLElement {
             const pGpu = sp.get('gpu');
             if (pGpu === 'webgl2' || pGpu === 'webgpu' || pGpu === 'auto') gpuPref = pGpu;
             const pUp = sp.get('upload');
-            if (pUp === 'blit' || pUp === 'direct') this.renderer.setUploadMode(pUp);
+            if (pUp === 'blit' || pUp === 'direct' || pUp === 'auto') {
+                this.renderer.setUploadMode(pUp);
+                const upSel = this.querySelector('[data-ctrl="upload-mode"]');
+                if (upSel) upSel.value = pUp;
+            }
         }
         const gpuSel = this.querySelector('[data-ctrl="gpu-backend"]');
         if (gpuSel) gpuSel.value = gpuPref;
@@ -810,7 +856,10 @@ export class OsvPlayerElement extends HTMLElement {
     _getOrCreateClipSource(clip) {
         let src = this._sourceCache.get(clip.url);
         if (!src) {
-            src = new HttpRangeSource(clip.url, { knownSize: clip.size });
+            src = new HttpRangeSource(clip.url, {
+                knownSize: clip.size,
+                maxCacheBytes: this._userState.ramBufferMb * 1024 * 1024,
+            });
             this._sourceCache.set(clip.url, src);
         }
         return src;
@@ -1259,6 +1308,8 @@ export class OsvPlayerElement extends HTMLElement {
 
     _startRenderLoop() {
         this._lastRafMs = performance.now();
+        this._fpsWindowStartMs = this._lastRafMs;
+        this._fpsFrames = 0;
         let hudTick = 0;
         let posterTick = 0;
 
@@ -1324,15 +1375,15 @@ export class OsvPlayerElement extends HTMLElement {
                     } catch {}
                 }
 
-                this._fpsAcc += dtSec;
                 this._fpsFrames++;
-                if (this._fpsAcc >= 0.5) {
-                    this._measuredFps = this._fpsFrames / this._fpsAcc;
-                    this._fpsAcc = 0;
+                const fpsElapsed = nowMs - this._fpsWindowStartMs;
+                if (fpsElapsed >= 500) {
+                    this._measuredFps = (this._fpsFrames * 1000) / fpsElapsed;
+                    this._fpsWindowStartMs = nowMs;
                     this._fpsFrames = 0;
                 }
 
-                if (++hudTick >= 5) {
+                if (++hudTick >= 15) {
                     hudTick = 0;
                     this._updateHud(pair.timeUs);
                 }
@@ -1365,13 +1416,16 @@ export class OsvPlayerElement extends HTMLElement {
                 const startPct = Math.max(0, Math.min(100, (globalUs / totalUs) * 100));
                 const endPct = Math.max(startPct, Math.min(100, ((globalUs + dbg.bufAheadSec * 1e6) / totalUs) * 100));
                 this.$scrubberBuf.style.left = `${startPct.toFixed(3)}%`;
-                this.$scrubberBuf.style.width = `${(endPct - startPct).toFixed(3)}%`;
+                const widthPct = endPct - startPct;
+                this.$scrubberBuf.style.width = dbg.bufAheadSec > 0.1
+                    ? `max(6px, ${widthPct.toFixed(3)}%)`
+                    : '0%';
             }
             const stateTag = dbg.recovering
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
             const gpuTag = this.renderer?.backend === 'webgl2'
-                ? (this.renderer.uploadMode === 'blit' ? 'GL2-4K' : 'GL2')
+                ? (this.renderer.uploadMode === 'blit' ? 'GL2-Blit' : 'GL2')
                 : 'WGPU';
             const modeTag = dbg.singleMux ? ' · 1×HW' : (dbg.standbyEye >= 0 ? ' · 1-eye' : '');
             const netTag = dbg.fetching ? '↓' : '';
@@ -1398,6 +1452,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>
                     <div><span>CORS 206 I/O</span><b>${totalReqs} req · ${formatBytes(totalFetched)}</b></div>
+                    <div><span>RAM Cache</span><b>${formatBytes(this.source?.cachedBytes || 0)} / ${formatBytes(this.source?.maxCacheBytes || 0)}</b></div>
                     ${this.timeline ? `<div><span>Concat Stream</span><b>${this.timeline.clips.length} clips · ${formatBytes(this.timeline.totalSizeBytes)}</b></div>` : ''}
                     ${this.timeline ? `<div><span>Next Clip Buffer</span><b>${prewarmStr}</b></div>` : ''}
                     <div><span>Dropped</span><b>${info.droppedFrames} file / ${this.decoder.droppedFrames} gpu</b></div>

@@ -203,7 +203,7 @@ export class OsvDecoderPipeline {
         if (this._activeChunk && this._activeChunk.endIdx > cursor) {
             cursor = this._activeChunk.endIdx;
         }
-        const maxLook = 10;
+        const maxLook = 160; // Up to ~80s lookahead for 1-2 GiB RAM buffers
         for (let i = 0; i < maxLook && cursor < total; i++) {
             const batch = Math.min(this.networkBatchFrames, total - cursor);
             const plan = this.engine.planGopRange(cursor, batch);
@@ -217,28 +217,36 @@ export class OsvDecoderPipeline {
     }
 
     /**
-     * Continuously keep up to 6 chunks (~3.0s = ~75 MiB) ahead of playback buffered
-     * into the HTTP Range LRU cache with at most 2 concurrent network requests.
+     * Continuously fill up to ~78% of the HTTP Range RAM cache ahead of playback
+     * (leaving ~22% behind the playhead for instant rewind) with up to 3 concurrent
+     * HTTP 206 streams — zero GPU VRAM / VA-API impact.
      */
     _pumpNetworkPrefetch() {
         if (this._disposed || typeof this.source.prefetch !== 'function') return;
         const total = this.clipInfo.totalVideoSamples;
         if (this.nextSampleIdx >= total) return;
-        if ((this.source.inFlightCount || 0) >= 2) return;
+        const maxConcurrent = 3;
+        if ((this.source.inFlightCount || 0) >= maxConcurrent) return;
 
         let cursor = this.nextSampleIdx;
         if (this._activeChunk && this._activeChunk.endIdx > cursor) {
             cursor = this._activeChunk.endIdx;
         }
-        const targetChunks = 4;
-        for (let look = 0; look < targetChunks && cursor < total; look++) {
-            if ((this.source.inFlightCount || 0) >= 2) break;
+        const maxCache = this.source.maxCacheBytes || (512 * 1024 * 1024);
+        const budgetBytes = Math.floor(maxCache * 0.78);
+        let plannedBytes = 0;
+        const maxChunks = 160;
+
+        for (let look = 0; look < maxChunks && cursor < total; look++) {
             const nb = Math.min(this.networkBatchFrames, total - cursor);
             const np = this.engine.planGopRange(cursor, nb);
-            if (np && np.length > 0 && np.length <= 48 * 1024 * 1024) {
-                if (typeof this.source.isRangeCached !== 'function' || !this.source.isRangeCached(np.offset, np.length)) {
-                    this.source.prefetch(np.offset, np.length);
-                }
+            if (!np || np.length <= 0 || np.length > 48 * 1024 * 1024) break;
+            if (plannedBytes + np.length > budgetBytes) break;
+            plannedBytes += np.length;
+
+            if (typeof this.source.isRangeCached !== 'function' || !this.source.isRangeCached(np.offset, np.length)) {
+                if ((this.source.inFlightCount || 0) >= maxConcurrent) break;
+                this.source.prefetch(np.offset, np.length);
             }
             cursor += nb;
         }
@@ -922,14 +930,22 @@ export class OsvDecoderPipeline {
         if (!this.playing) return this.currentTimeUs;
 
         const nowMs = performance.now();
-        // If the tab was backgrounded or the OS stalled for > 250ms, re-anchor the
-        // clock cleanly instead of leaping forward and discarding queued frames.
-        if (this._lastClockTickMs > 0 && (nowMs - this._lastClockTickMs) > 250) {
-            this._clockMediaOriginUs = this.currentTimeUs;
-            this._clockPerfOrigin = nowMs;
-            this._lastProgressPerfMs = nowMs;
-            this._lastClockTickMs = nowMs;
-            return this.currentTimeUs;
+        // If the tab was backgrounded or paused by the OS for > 1.5s, re-anchor the
+        // clock cleanly; for transient slow frames (250ms..1500ms) advance smoothly
+        // capped at +150ms so playback NEVER freezes dead on heavy GPU frames!
+        if (this._lastClockTickMs > 0) {
+            const tickGapMs = nowMs - this._lastClockTickMs;
+            if (tickGapMs > 1500) {
+                this._clockMediaOriginUs = this.currentTimeUs;
+                this._clockPerfOrigin = nowMs;
+                this._lastProgressPerfMs = nowMs;
+                this._lastClockTickMs = nowMs;
+                return this.currentTimeUs;
+            }
+            if (tickGapMs > 150) {
+                this._clockMediaOriginUs = this.currentTimeUs + 150 * this.playbackRate * 1000;
+                this._clockPerfOrigin = nowMs;
+            }
         }
         this._lastClockTickMs = nowMs;
 

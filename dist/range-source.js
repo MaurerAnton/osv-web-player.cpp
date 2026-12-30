@@ -16,7 +16,10 @@ export class HttpRangeSource {
         this._directUrl = null; // Cached redirected signed CDN URL (e.g. us.aws.cdn.hf.co)
         this.size = Number(cfg.knownSize || 0);
         this.supportsRanges = this.size > 0;
-        this.maxCacheBytes = cfg.maxCacheBytes || 96 * 1024 * 1024;
+        const defaultCacheMb = (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 4)
+            ? 256
+            : 512;
+        this.maxCacheBytes = cfg.maxCacheBytes || defaultCacheMb * 1024 * 1024;
         this.cachedBytes = 0;
         /** @type {Map<string, {offset: number, length: number, data: Uint8Array}>} */
         this.cache = new Map();
@@ -320,6 +323,16 @@ export class HttpRangeSource {
         this.cachedBytes += data.byteLength;
     }
 
+    setMaxCacheBytes(bytes) {
+        this.maxCacheBytes = Math.max(64 * 1024 * 1024, Math.floor(bytes));
+        while (this.cachedBytes > this.maxCacheBytes && this.cache.size > 0) {
+            const oldestKey = this.cache.keys().next().value;
+            const oldest = this.cache.get(oldestKey);
+            this.cache.delete(oldestKey);
+            this.cachedBytes -= oldest.length;
+        }
+    }
+
     clearCache() {
         this.cache.clear();
         this.cachedBytes = 0;
@@ -354,5 +367,8 @@ export class FileByteSource {
     cancelPrefetches() {}
     isRangeCached() { return true; }
     get inFlightCount() { return 0; }
+    get cachedBytes() { return 0; }
+    get maxCacheBytes() { return 0; }
+    setMaxCacheBytes() {}
     clearCache() {}
 }
