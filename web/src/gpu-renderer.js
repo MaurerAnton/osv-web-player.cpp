@@ -67,13 +67,17 @@ export class OsvGpuRenderer {
         this._pendingUploadSync = null;
         this.avgGpuSyncMs = 0;
         this.lastVisibleLenses = { v0: true, v1: true };
-        // Auto-adaptive upload path: start with fast GPU Direct 8K; auto-switch to
-        // 1536px 2D blit if WebGL ever loses context on a driver.
-        this.uploadMode = 'direct'; // 'direct' | 'blit'
+        // On Linux desktop Chromium (Intel Iris Xe / Mesa iris + VA-API iHD),
+        // direct WebGL2 texImage2D on 3840x3840 10-bit P010 VideoFrames repeatedly
+        // causes GPU-process hangs / context losses under power limits. Default
+        // Linux desktop to zero-reallocation Skia-accelerated 1536px Blit +
+        // texSubImage2D with immediate VideoFrame.close(); use Direct 8K elsewhere.
+        this.uploadMode = isLinuxDesktop() ? 'blit' : 'direct'; // 'direct' | 'blit'
+        this.blitRes = 1536;
         this._glLossCount = 0;
         // Adaptive GPU video upload cadence: 60fps camera rendering always runs at full
-        // display refresh, while 3840x3840 P010 texImage2D upload cadence starts safe at
-        // 30fps on Linux desktop (ramping to 60fps if GPU sync <= 11ms) or 60fps elsewhere.
+        // display refresh, while video upload cadence starts at rock-solid 30fps on Linux
+        // desktop (user can override to 60fps anytime via Video Rate or ?vfps=60).
         this.videoFpsMode = 'auto'; // 'auto' | '60' | '30'
         this.effectiveVideoFps = isLinuxDesktop() ? 30 : 60;
         this._adaptiveLastChangeMs = 0;
@@ -90,12 +94,32 @@ export class OsvGpuRenderer {
 
     setUploadMode(mode) {
         if (mode === 'auto') {
-            this.uploadMode = this._glLossCount >= 1 ? 'blit' : 'direct';
+            this.uploadMode = (this._glLossCount >= 1 || isLinuxDesktop()) ? 'blit' : 'direct';
+            this.blitRes = 1536;
+        } else if (mode === 'blit1280') {
+            this.uploadMode = 'blit';
+            this.blitRes = 1280;
+        } else if (mode === 'blit') {
+            this.uploadMode = 'blit';
+            this.blitRes = 1536;
         } else {
-            this.uploadMode = mode === 'blit' ? 'blit' : 'direct';
+            this.uploadMode = 'direct';
+        }
+        // Reset persistent GL texture dimensions so next upload allocates the new size cleanly
+        this._glTex0W = 0;
+        this._glTex0H = 0;
+        this._glTex1W = 0;
+        this._glTex1H = 0;
+        if (this.uploadMode === 'blit' && this._blitCanvas0 && this._blitCanvas0.width !== this.blitRes) {
+            this._blitCanvas0 = null;
+            this._blitCtx0 = null;
+            this._blitCanvas1 = null;
+            this._blitCtx1 = null;
         }
         if (this.backend === 'webgl2') {
-            this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe Blit' : 'WebGL2 Float32';
+            this.backendLabel = this.uploadMode === 'blit'
+                ? `WebGL2 Safe Blit (${this.blitRes}px)`
+                : 'WebGL2 Float32';
         }
     }
 
@@ -208,11 +232,12 @@ export class OsvGpuRenderer {
         const nowMs = performance.now();
         this._pollRetiringBatches(nowMs);
         if (!this._hasValidGlFrame) return true;
-        // Double-buffered sync ring: allow up to 2 in-flight GPU uploads (zero frame halving)
-        if (this._retiringBatches.length >= 2) return false;
+        // Double-buffered sync ring for Direct mode; Blit mode closes VideoFrames immediately
+        if (this.uploadMode === 'direct' && this._retiringBatches.length >= 2) return false;
         if (playing) {
-            // 29ms threshold aligns cleanly to every 2nd 60Hz VSync (33.3ms = locked 30.0 fps)
-            const minGapMs = (this.uploadMode === 'blit' || this.effectiveVideoFps <= 30) ? 29 : 0;
+            // 29ms threshold aligns cleanly to every 2nd 60Hz VSync (33.3ms = locked 30.0 fps);
+            // explicit Video Rate = 60 unlocks full 60fps even in Safe Blit mode!
+            const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
             if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
                 return false;
             }
@@ -221,7 +246,7 @@ export class OsvGpuRenderer {
     }
 
     _ensureBlitCanvas(slot) {
-        const res = 1536;
+        const res = this.blitRes || 1536;
         if (slot === 0) {
             if (!this._blitCanvas0) {
                 this._blitCanvas0 = typeof OffscreenCanvas !== 'undefined'
@@ -601,7 +626,9 @@ export class OsvGpuRenderer {
 
         this.backend = 'webgl2';
         this.hdrActive = false;
-        this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe Blit' : 'WebGL2 Float32';
+        this.backendLabel = this.uploadMode === 'blit'
+            ? `WebGL2 Safe Blit (${this.blitRes}px)`
+            : 'WebGL2 Float32';
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
@@ -797,7 +824,16 @@ export class OsvGpuRenderer {
             const { canvas, ctx } = this._ensureBlitCanvas(slot);
             if (ctx) {
                 ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+                const curW = slot === 0 ? this._glTex0W : this._glTex1W;
+                const curH = slot === 0 ? this._glTex0H : this._glTex1H;
+                if (curW !== canvas.width || curH !== canvas.height) {
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+                    if (slot === 0) { this._glTex0W = canvas.width; this._glTex0H = canvas.height; }
+                    else { this._glTex1W = canvas.width; this._glTex1H = canvas.height; }
+                } else {
+                    // Persistent GPU texture update: zero GEM BO reallocation churn!
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+                }
                 return;
             }
         }
@@ -818,10 +854,10 @@ export class OsvGpuRenderer {
         }
         this._pollRetiringBatches(nowMs);
 
-        // Double-buffered upload readiness (never blocks every other frame like a 1-slot sync!)
-        let gpuReadyForUpload = !this._hasValidGlFrame || this._retiringBatches.length < 2;
+        // Double-buffered upload readiness for Direct mode; Blit mode closes frames immediately
+        let gpuReadyForUpload = !this._hasValidGlFrame || this.uploadMode === 'blit' || this._retiringBatches.length < 2;
         if (gpuReadyForUpload && this._hasValidGlFrame && opts?.playing) {
-            const minGapMs = (this.uploadMode === 'blit' || this.effectiveVideoFps <= 30) ? 29 : 0;
+            const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
             if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
                 gpuReadyForUpload = false;
             }
@@ -884,7 +920,9 @@ export class OsvGpuRenderer {
 
         gl.uniform4fv(this.uParamsLoc, uniformFloats);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-        if (uploadedFresh && typeof gl.fenceSync === 'function') {
+        // Only defer VideoFrame.close() via fenceSync in Direct 8K mode; in Safe Blit mode
+        // ctx.drawImage(VideoFrame) already consumed the frame so immediate close frees VA-API!
+        if (uploadedFresh && this.uploadMode === 'direct' && typeof gl.fenceSync === 'function') {
             this._pendingUploadSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
             gl.flush();
         }

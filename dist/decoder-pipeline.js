@@ -64,9 +64,9 @@ export class OsvDecoderPipeline {
         // Keep <= 3 frames in-flight in each decoder and <= 3 queued frames per lens
         // (~8-10 surfaces total) while keeping GOP network buffers in cheap CPU RAM.
         const isHighRes = clipInfo.videoWidth >= 3000;
-        this.maxInFlight = isHighRes ? 3 : 6;
-        this.maxQueueDepth = isHighRes ? 3 : 8;
-        this.hardQueueCap = isHighRes ? 6 : 14;
+        this.maxInFlight = isHighRes ? 2 : 6;
+        this.maxQueueDepth = isHighRes ? 2 : 8;
+        this.hardQueueCap = isHighRes ? 4 : 14;
 
         const fps = clipInfo.nominalFps || 30;
         this.networkBatchFrames = isHighRes
@@ -249,7 +249,10 @@ export class OsvDecoderPipeline {
         if (this._disposed || typeof this.source.prefetch !== 'function') return;
         const total = this.clipInfo.totalVideoSamples;
         if (this.nextSampleIdx >= total) return;
-        const maxConcurrent = 3;
+        // Keep startup smooth on power-limited laptops: 1 prefetch stream while the first
+        // few frames kick off, then 2 concurrent streams to steadily fill 512 MiB RAM cache
+        // (~180-220 Mbps) without starving the decoder with a 3-stream TLS CPU spike!
+        const maxConcurrent = this.decodedFrames < 6 ? 1 : 2;
         if ((this.source.inFlightCount || 0) >= maxConcurrent) return;
 
         let cursor = this.nextSampleIdx;
@@ -1374,11 +1377,11 @@ export class OsvDecoderPipeline {
         const singleActiveEye = !isSeeking && this.isDual && this._standbyEye >= 0;
         const inflightCap = isSeeking
             ? this.maxInFlight + 1
-            : (singleActiveEye ? Math.max(this.maxInFlight, 4) : this.maxInFlight);
+            : (singleActiveEye ? Math.max(this.maxInFlight, 3) : this.maxInFlight);
         const queueCap = isSeeking
             ? this.maxQueueDepth + 1
-            : (singleActiveEye ? Math.max(this.maxQueueDepth, 5) : this.maxQueueDepth);
-        const hardCap = singleActiveEye ? Math.max(this.hardQueueCap, 8) : this.hardQueueCap;
+            : (singleActiveEye ? Math.max(this.maxQueueDepth, 3) : this.maxQueueDepth);
+        const hardCap = singleActiveEye ? Math.max(this.hardQueueCap, 6) : this.hardQueueCap;
 
         let fedThisTick = 0;
         const maxPerTick = isSeeking ? 6 : Math.max(4, Math.ceil(this.playbackRate * 3));
@@ -1573,7 +1576,7 @@ export class OsvDecoderPipeline {
             this._pumpNetworkPrefetch();
         }
 
-        const queueTarget = (this.isDual && this._standbyEye >= 0) ? Math.max(this.maxQueueDepth, 5) : this.maxQueueDepth;
+        const queueTarget = (this.isDual && this._standbyEye >= 0) ? Math.max(this.maxQueueDepth, 3) : this.maxQueueDepth;
         const needMoreFrames = (this._standbyEye !== 0 && this.queue0.length < queueTarget) ||
             (this.isDual && this._standbyEye !== 1 && this.queue1.length < queueTarget);
         if (!needMoreFrames) return;

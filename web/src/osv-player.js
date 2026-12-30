@@ -357,9 +357,10 @@ export class OsvPlayerElement extends HTMLElement {
                             <label class="osv-field-inline">
                                 <span>Texture Upload</span>
                                 <select data-ctrl="upload-mode">
-                                    <option value="auto">Auto (Direct 8K)</option>
+                                    <option value="auto">Auto (Safe Blit on Linux)</option>
+                                    <option value="blit">Safe Blit (1536px GPU)</option>
+                                    <option value="blit1280">Fast Blit (1280px)</option>
                                     <option value="direct">Direct 8K (3840px)</option>
-                                    <option value="blit">Safe Blit (1536px)</option>
                                 </select>
                             </label>
                             <label class="osv-field-inline">
@@ -441,7 +442,8 @@ export class OsvPlayerElement extends HTMLElement {
 
         this.$stage = this.querySelector('.osv-stage');
         this.$poster = this.querySelector('.osv-poster');
-        this.$posterCtx = this.$poster ? this.$poster.getContext('2d') : null;
+        // Keep the 640x360 fallback poster in CPU RAM so it NEVER turns black if Chromium's GPU process respawns
+        this.$posterCtx = this.$poster ? this.$poster.getContext('2d', { willReadFrequently: true }) : null;
         this.$canvas = this.querySelector('.osv-canvas');
         this.$drop = this.querySelector('.osv-drop-overlay');
         this.$status = this.querySelector('.osv-status-banner');
@@ -822,8 +824,8 @@ export class OsvPlayerElement extends HTMLElement {
         const { shaderBase } = this._resolveAssetUrls();
         this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase, {
             onContextLost: () => {
-                // Hide cleared WebGL canvas so the 2D poster canvas underneath keeps showing last frame!
-                if (this.$canvas) this.$canvas.style.opacity = '0';
+                // Hide cleared WebGL canvas only if CPU-RAM poster holds a valid snapshot
+                if (this.$canvas && this._hasPosterSnapshot) this.$canvas.style.opacity = '0';
                 this.decoder?.onGpuContextLost?.();
                 this._setStatus('Recovering GPU context...');
             },
@@ -846,7 +848,7 @@ export class OsvPlayerElement extends HTMLElement {
             const pGpu = sp.get('gpu');
             if (pGpu === 'webgl2' || pGpu === 'webgpu' || pGpu === 'auto') gpuPref = pGpu;
             const pUp = sp.get('upload');
-            if (pUp === 'blit' || pUp === 'direct' || pUp === 'auto') {
+            if (pUp === 'blit' || pUp === 'blit1280' || pUp === 'direct' || pUp === 'auto') {
                 this.renderer.setUploadMode(pUp);
                 const upSel = this.querySelector('[data-ctrl="upload-mode"]');
                 if (upSel) upSel.value = pUp;
@@ -1342,7 +1344,8 @@ export class OsvPlayerElement extends HTMLElement {
         this._fpsFrames = 0;
         this._videoFpsFrames = 0;
         this._hasPosterSnapshot = false;
-        let hudTick = 0;
+        this._lastInteractiveMs = 0;
+        let hudTick = 14; // Update HUD immediately on the very first rAF tick!
         let posterTick = 0;
 
         // Main-thread watchdog: if WebGPU hangs Chromium's Viz compositor so rAF stops
@@ -1393,8 +1396,12 @@ export class OsvPlayerElement extends HTMLElement {
                     }
                 }
 
-                // Drive full 0fps off-screen eye standby on WebGL2 with 600ms entry hysteresis
-                // and instant wake-up whenever the user drags/rotates toward the other hemisphere.
+                // Drive full 0fps off-screen eye standby on WebGL2: engage IMMEDIATELY on
+                // startup (zero 2-eye VA-API spike on Frame 0!) and apply a short 350ms
+                // hysteresis only right after interactive drag/key rotation stops.
+                if (forceBoth) {
+                    this._lastInteractiveMs = nowMs;
+                }
                 if (this.renderer.backend === 'webgl2' && this.decoder.playing && !forceBoth) {
                     const vis = this.renderer.lastVisibleLenses;
                     const wantStandby = (vis && vis.v0 && !vis.v1) ? 1 : ((vis && !vis.v0 && vis.v1) ? 0 : -1);
@@ -1402,10 +1409,8 @@ export class OsvPlayerElement extends HTMLElement {
                         this._standbyCandidate = -1;
                         this._standbyCandidateSince = 0;
                         this.decoder.setStandbyEye(-1);
-                    } else if (wantStandby !== this._standbyCandidate) {
+                    } else if (this._lastInteractiveMs === 0 || (nowMs - this._lastInteractiveMs) >= 350) {
                         this._standbyCandidate = wantStandby;
-                        this._standbyCandidateSince = nowMs;
-                    } else if ((nowMs - this._standbyCandidateSince) >= 600) {
                         this.decoder.setStandbyEye(wantStandby);
                     }
                 } else {
