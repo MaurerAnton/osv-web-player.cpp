@@ -35,22 +35,23 @@ osv-player.osv-player-host {
     width: 100%;
     height: 100%;
     outline: none;
-    background: radial-gradient(circle at 50% 45%, #111827 0%, #05070b 100%);
+    background: #070a10;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
 
-.osv-poster {
-    position: absolute;
-    inset: 0;
+.osv-viewport {
+    position: relative;
+    flex: 1;
+    min-height: 0;
     width: 100%;
-    height: 100%;
-    display: block;
-    pointer-events: none;
-    z-index: 0;
+    background: #05070b;
+    overflow: hidden;
 }
 
 .osv-canvas {
     position: relative;
-    z-index: 1;
     display: block;
     width: 100%;
     height: 100%;
@@ -64,53 +65,47 @@ osv-player.osv-player-host {
 
 .osv-stage.hud-hidden .osv-topbar,
 .osv-stage.hud-hidden .osv-controls {
-    opacity: 0;
-    pointer-events: none;
+    display: none;
 }
 
-/* Top HUD bar — isolated on its own compositor layer to prevent Linux Skia partial-tile artifacts */
+/* Top HUD bar — docked above the WebGL viewport as a solid opaque band (zero canvas overlap,
+   avoiding Intel Gen12 Mesa / Wayland Skia-over-WebGL compositor tile corruption) */
 .osv-topbar {
-    position: absolute;
-    top: 12px;
-    left: 12px;
-    right: 12px;
+    position: relative;
+    flex-shrink: 0;
+    padding: 7px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
+    background: #0a0e16;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     z-index: 10;
-    pointer-events: none;
-    transition: opacity 0.2s ease;
-    isolation: isolate;
-    transform: translateZ(0);
-    backface-visibility: hidden;
 }
 
 .osv-brand-group,
 .osv-top-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
-    pointer-events: auto;
 }
 
 .osv-badge {
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.03em;
-    padding: 5px 10px;
+    padding: 4px 9px;
     border-radius: 999px;
-    background: #0b0f17;
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: #121824;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     color: var(--osv-text);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
 .osv-badge-primary {
     background: #102438;
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: rgba(56, 189, 248, 0.5);
     color: #e0f2fe;
 }
 
@@ -120,7 +115,7 @@ osv-player.osv-player-host {
 
 .osv-badge-stream {
     color: #86efac;
-    border-color: rgba(134, 239, 172, 0.4);
+    border-color: rgba(134, 239, 172, 0.38);
     background: #0d2418;
 }
 
@@ -132,12 +127,11 @@ osv-player.osv-player-host {
     font-family: var(--osv-mono);
     font-variant-numeric: tabular-nums;
     font-size: 11px;
-    padding: 5px 10px;
+    padding: 4px 9px;
     border-radius: 999px;
-    background: #0b0f17;
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: #121824;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     color: #cbd5e1;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
 .osv-btn {
@@ -145,17 +139,16 @@ osv-player.osv-player-host {
     font-size: 12px;
     font-weight: 600;
     color: var(--osv-text);
-    background: #0b0f17;
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: #141b29;
+    border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: 8px;
-    padding: 6px 11px;
+    padding: 5px 10px;
     cursor: pointer;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
     transition: background 0.15s, border-color 0.15s;
 }
 
 .osv-btn:hover {
-    background: rgba(56, 189, 248, 0.2);
+    background: #1b2f45;
     border-color: rgba(56, 189, 248, 0.5);
 }
 
@@ -169,24 +162,17 @@ osv-player.osv-player-host {
     background: #7dd3fc;
 }
 
-/* Bottom Cinema Transport Bar */
+/* Bottom Cinema Transport Bar — docked cleanly below the WebGL viewport */
 .osv-controls {
-    position: absolute;
-    left: 12px;
-    right: 12px;
-    bottom: 12px;
-    padding: 10px 14px;
-    border-radius: 14px;
-    background: rgba(11, 15, 23, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    position: relative;
+    flex-shrink: 0;
+    padding: 8px 14px 10px;
+    background: #0a0e16;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
     z-index: 10;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    transition: opacity 0.2s ease;
-    isolation: isolate;
-    transform: translateZ(0);
-    backface-visibility: hidden;
+    gap: 7px;
 }
 
 .osv-scrubber-row {
@@ -342,19 +328,18 @@ osv-player.osv-player-host {
 /* Optics & Color Slide-over Drawer */
 .osv-drawer {
     position: absolute;
-    top: 58px;
-    right: 12px;
-    bottom: 108px;
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
     width: 310px;
-    max-width: calc(100% - 24px);
-    background: rgba(11, 15, 22, 0.94);
+    max-width: calc(100% - 20px);
+    background: #0b0f17;
     border: 1px solid var(--osv-border);
-    border-radius: 14px;
+    border-radius: 12px;
     z-index: 20;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
 }
 
 .osv-drawer[hidden] {

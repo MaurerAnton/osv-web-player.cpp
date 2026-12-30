@@ -221,31 +221,6 @@ export class OsvPlayerElement extends HTMLElement {
         this.classList.add('osv-player-host');
         this.innerHTML = `
             <div class="osv-stage" tabindex="0" role="region" aria-label="360 OSV Video Player">
-                <canvas class="osv-poster" width="640" height="360" aria-hidden="true"></canvas>
-                <canvas class="osv-canvas"></canvas>
-
-                <div class="osv-drop-overlay" hidden>
-                    <div class="osv-drop-card">
-                        <div class="osv-drop-title">Drop DJI .OSV or .LRF file</div>
-                        <div class="osv-drop-sub">Streams directly from disk via zero-copy File.slice()</div>
-                    </div>
-                </div>
-
-                <div class="osv-status-banner" hidden>
-                    <span class="osv-spinner"></span>
-                    <span class="osv-status-text">Initializing C++ WASM core...</span>
-                </div>
-
-                <div class="osv-error-banner" hidden>
-                    <div class="osv-error-title">Playback Notice</div>
-                    <div class="osv-error-msg"></div>
-                    <div class="osv-error-actions">
-                        <button type="button" class="osv-btn osv-btn-accent" data-action="retry">Retry Stream</button>
-                        <button type="button" class="osv-btn" data-action="open-file">Open Local .OSV</button>
-                        <button type="button" class="osv-btn" data-action="try-lrf" hidden>Switch to .LRF Proxy</button>
-                    </div>
-                </div>
-
                 <div class="osv-topbar">
                     <div class="osv-brand-group">
                         <span class="osv-badge osv-badge-primary" data-el="camera-badge">OSV 360</span>
@@ -261,7 +236,32 @@ export class OsvPlayerElement extends HTMLElement {
                     </div>
                 </div>
 
-                <aside class="osv-drawer" hidden>
+                <div class="osv-viewport">
+                    <canvas class="osv-canvas"></canvas>
+
+                    <div class="osv-drop-overlay" hidden>
+                        <div class="osv-drop-card">
+                            <div class="osv-drop-title">Drop DJI .OSV or .LRF file</div>
+                            <div class="osv-drop-sub">Streams directly from disk via zero-copy File.slice()</div>
+                        </div>
+                    </div>
+
+                    <div class="osv-status-banner" hidden>
+                        <span class="osv-spinner"></span>
+                        <span class="osv-status-text">Initializing C++ WASM core...</span>
+                    </div>
+
+                    <div class="osv-error-banner" hidden>
+                        <div class="osv-error-title">Playback Notice</div>
+                        <div class="osv-error-msg"></div>
+                        <div class="osv-error-actions">
+                            <button type="button" class="osv-btn osv-btn-accent" data-action="retry">Retry Stream</button>
+                            <button type="button" class="osv-btn" data-action="open-file">Open Local .OSV</button>
+                            <button type="button" class="osv-btn" data-action="try-lrf" hidden>Switch to .LRF Proxy</button>
+                        </div>
+                    </div>
+
+                    <aside class="osv-drawer" hidden>
                     <div class="osv-drawer-header">
                         <span>Optics · 10-bit Color · Telemetry</span>
                         <button type="button" class="osv-icon-btn" data-action="close-drawer" aria-label="Close">✕</button>
@@ -384,6 +384,7 @@ export class OsvPlayerElement extends HTMLElement {
                         </section>
                     </div>
                 </aside>
+                </div>
 
                 <div class="osv-controls">
                     <div class="osv-scrubber-row">
