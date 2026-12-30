@@ -116,6 +116,17 @@ export class OsvDecoderPipeline {
         this._lastDecoderError = '';
         this.isBuffering = false;
 
+        // Single-decoder time-multiplexed 360 fallback (engages automatically when
+        // the GPU/VA-API driver only permits ONE 4K 10-bit HEVC session at a time)
+        this.singleMux = false;
+        this.muxRes = 1280; // Exact 1/3 of 3840x3840 (~6.25 MiB/eye ImageBitmap, zero VA-API surfaces held)
+        this._muxBusy = false;
+        this._muxTargetTrack = 0;
+        this._muxOutList = null;
+        this._muxPendingBitmaps = 0;
+        this._muxEpoch = 0;
+        this._tsMap = new WeakMap();
+
         // Web Audio scheduler
         this.audioCtx = null;
         this.gainNode = null;
@@ -151,19 +162,135 @@ export class OsvDecoderPipeline {
         if (this.activeFrame1) { try { this.activeFrame1.close(); } catch {} this.activeFrame1 = null; }
     }
 
+    _frameTs(f) {
+        if (!f) return 0;
+        const mapped = this._tsMap.get(f);
+        return mapped !== undefined ? mapped : (f.timestamp || 0);
+    }
+
     getDebugState() {
         return {
             q0: this.queue0.length,
             q1: this.isDual ? this.queue1.length : 0,
             d0: this.dec0?.decodeQueueSize ?? -1,
-            d1: this.isDual ? (this.dec1?.decodeQueueSize ?? -1) : 0,
-            fetching: this._fetchingChunk,
+            d1: (!this.singleMux && this.isDual) ? (this.dec1?.decodeQueueSize ?? -1) : 0,
+            fetching: this._fetchingChunk || this._muxBusy,
             buffering: this.isBuffering,
             recovering: this._recovering,
+            singleMux: this.singleMux,
             lastErr: this._lastDecoderError,
             nextIdx: this.nextSampleIdx,
             total: this.clipInfo.totalVideoSamples,
         };
+    }
+
+    /**
+     * Staggered hardware probe: initialize dec0 first on Frame 0, then dec1.
+     * Avoids libva concurrent-context race conditions and detects single-session
+     * VA-API limits so we can transparently engage single-decoder 360 mux mode.
+     */
+    async _probeDualOrSingleDecoder(initialSeekUs) {
+        // Test whether dec0 works alone first
+        this._seekEpoch++;
+        const epoch = this._seekEpoch;
+        if (this._abort) this._abort.abort();
+        this._abort = new AbortController();
+        this._clearQueues();
+        this._activeChunk = null;
+        this._fetchingChunk = false;
+
+        const clampedUs = Math.max(0, Math.min(initialSeekUs, Math.max(0, this.durationUs - 1000)));
+        const targetIdx = this.engine.findSampleAtUs(0, clampedUs);
+        let syncIdx = this.engine.findSyncBefore(0, targetIdx);
+        if (this.isDual) {
+            syncIdx = Math.min(syncIdx, this.engine.findSyncBefore(1, targetIdx));
+        }
+        this.nextSampleIdx = syncIdx;
+        this._skipBeforeUs = Math.max(0, clampedUs - 40000);
+
+        await this._ensureChunkLoaded(epoch);
+        if (this._disposed || epoch !== this._seekEpoch || !this._activeChunk) {
+            return { dec0Ok: false, dec1Ok: false };
+        }
+        const chunk = this._activeChunk;
+        const sliceFor = (sample) => {
+            if (!sample || sample.size === 0) return null;
+            if (sample.offset < chunk.offset || (sample.offset + sample.size) > (chunk.offset + chunk.buf.byteLength)) return null;
+            const rel = sample.offset - chunk.offset;
+            return chunk.buf.subarray(rel, rel + sample.size);
+        };
+
+        // 1) Open dec0 alone and verify it actually decodes Frame 0
+        this._closeDecoders();
+        let dec0GotFrame = false;
+        let dec0Err = '';
+        this.dec0 = new VideoDecoder({
+            output: (frame) => {
+                dec0GotFrame = true;
+                frame.close();
+            },
+            error: (err) => {
+                dec0Err = `dec0: ${err?.name || 'Error'}: ${err?.message || err}`;
+                this._lastDecoderError = dec0Err;
+            },
+        });
+        try {
+            this.dec0.configure(this._cfg0);
+            const s0 = this.engine.getSample(0, syncIdx);
+            const b0 = sliceFor(s0);
+            if (s0 && b0) {
+                this.dec0.decode(new EncodedVideoChunk({
+                    type: 'key',
+                    timestamp: Math.round(s0.ptsUs),
+                    duration: Math.round(s0.durUs),
+                    data: b0,
+                }));
+                await this.dec0.flush();
+            }
+        } catch (err) {
+            dec0Err = dec0Err || `dec0: ${err?.message || err}`;
+            this._lastDecoderError = dec0Err;
+        }
+        const dec0Ok = dec0GotFrame && !dec0Err && this.dec0?.state === 'configured';
+        if (!dec0Ok || !this.isDual) {
+            this._closeDecoders();
+            return { dec0Ok, dec1Ok: !this.isDual };
+        }
+
+        // 2) With dec0 ALREADY live and settled (staggered!), test opening dec1 concurrently
+        let dec1GotFrame = false;
+        let dec1Err = '';
+        this.dec1 = new VideoDecoder({
+            output: (frame) => {
+                dec1GotFrame = true;
+                frame.close();
+            },
+            error: (err) => {
+                dec1Err = `dec1: ${err?.name || 'Error'}: ${err?.message || err}`;
+                this._lastDecoderError = dec1Err;
+            },
+        });
+        try {
+            this.dec1.configure(this._cfg1);
+            const s1 = this.engine.getSample(1, syncIdx);
+            const b1 = sliceFor(s1);
+            if (s1 && b1) {
+                this.dec1.decode(new EncodedVideoChunk({
+                    type: 'key',
+                    timestamp: Math.round(s1.ptsUs),
+                    duration: Math.round(s1.durUs),
+                    data: b1,
+                }));
+                await this.dec1.flush();
+            }
+        } catch (err) {
+            dec1Err = dec1Err || `dec1: ${err?.message || err}`;
+            this._lastDecoderError = dec1Err;
+        }
+        const dec1Ok = dec1GotFrame && !dec1Err && this.dec1?.state === 'configured';
+        this._closeDecoders();
+        await new Promise((r) => setTimeout(r, 80));
+        return { dec0Ok, dec1Ok };
     }
 
     async init(initialSeekUs = 0, autoPlay = false) {
@@ -174,28 +301,45 @@ export class OsvDecoderPipeline {
                 this.mode = 'webcodecs';
                 this._inInit = true;
                 try {
+                    let singleCapableTier = -1;
                     for (let t = 0; t < this._configTiers.length; t++) {
                         this._applyConfigTier(t);
                         this._lastDecoderError = '';
-                        try {
-                            await this.seek(initialSeekUs, false);
-                        } catch (err) {
-                            this._lastDecoderError = this._lastDecoderError || (err?.message || String(err));
-                        }
+                        const probe = await this._probeDualOrSingleDecoder(initialSeekUs);
                         if (this._disposed) return;
-                        const decOk = this.dec0 && this.dec0.state === 'configured' &&
-                            (!this.isDual || (this.dec1 && this.dec1.state === 'configured'));
-                        if (decOk && this.isFirstFrameReady()) {
-                            if (autoPlay) this.play();
-                            return;
+
+                        if (probe.dec0Ok && this.isDual && singleCapableTier < 0) {
+                            // Remember that this tier CAN run single-decoder 360 mux mode!
+                            singleCapableTier = t;
                         }
-                        // Close failed tier and briefly cool down before trying next fallback tier
+                        if (probe.dec0Ok && probe.dec1Ok) {
+                            // Full dual-stream 8K60 hardware mode works!
+                            this.singleMux = false;
+                            await this.seek(initialSeekUs, false);
+                            if (this._disposed) return;
+                            const decOk = this.dec0 && this.dec0.state === 'configured' &&
+                                (!this.isDual || (this.dec1 && this.dec1.state === 'configured'));
+                            if (decOk && this.isFirstFrameReady()) {
+                                if (autoPlay) this.play();
+                                return;
+                            }
+                        }
                         this._closeDecoders();
                         if (t + 1 < this._configTiers.length) {
-                            console.warn(
-                                `[osv-player] WebCodecs tier ${t} (${this.hwAccelLabel}) failed during init (${this._lastDecoderError || 'no output'}), trying fallback...`
-                            );
-                            await new Promise((r) => setTimeout(r, 250));
+                            await new Promise((r) => setTimeout(r, 150));
+                        }
+                    }
+
+                    // Dual concurrent 4K 10-bit decoders unavailable (e.g. VA-API single-session
+                    // limit or busy GPU process) — seamlessly engage 1xHW Multiplexed 360 mode!
+                    if (singleCapableTier >= 0 && typeof createImageBitmap === 'function') {
+                        this._applyConfigTier(singleCapableTier);
+                        this._enableSingleMuxMode();
+                        await this.seek(initialSeekUs, false);
+                        if (this._disposed) return;
+                        if (this.isFirstFrameReady()) {
+                            if (autoPlay) this.play();
+                            return;
                         }
                     }
                 } finally {
@@ -220,6 +364,13 @@ export class OsvDecoderPipeline {
             `Browser could not decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} (${this.clipInfo.videoWidth}x${this.clipInfo.videoHeight} ${this.clipInfo.bitDepth}-bit)${detail}. ` +
             'Use Chrome/Edge/Safari with hardware HEVC Main 10 support.'
         );
+    }
+
+    _enableSingleMuxMode() {
+        this.singleMux = true;
+        const bits = this.clipInfo.bitDepth || 10;
+        this.hwAccelLabel = `1×HW Mux 360° (${bits}-bit)`;
+        this.cb.onTierChanged?.(this.hwAccelLabel);
     }
 
     async _tryInitWebCodecs() {
@@ -317,44 +468,85 @@ export class OsvDecoderPipeline {
             this._triggerRecovery(detail);
         };
 
-        this.dec0 = new VideoDecoder({
-            output: (frame) => {
-                if (this._disposed || epoch !== this._seekEpoch) {
-                    frame.close();
-                    return;
-                }
-                this._lastProgressPerfMs = performance.now();
-                this._recoveryCount = 0;
-                if (frame.timestamp + 2000 < this._skipBeforeUs) {
-                    frame.close();
-                    return;
-                }
-                this.decodedFrames++;
-                this.queue0.push(frame);
-                this._trimQueue(this.queue0, this.hardQueueCap);
-            },
-            error: makeErrorHandler('dec0'),
-        });
-        this.dec0.configure(this._cfg0);
-
-        if (this.isDual) {
-            this.dec1 = new VideoDecoder({
+        if (this.singleMux) {
+            this._muxPendingBitmaps = 0;
+            this._muxOutList = null;
+            this.dec0 = new VideoDecoder({
+                output: (frame) => {
+                    if (this._disposed || epoch !== this._seekEpoch || !this._muxOutList) {
+                        frame.close();
+                        return;
+                    }
+                    this._lastProgressPerfMs = performance.now();
+                    this._recoveryCount = 0;
+                    const ts = frame.timestamp;
+                    if (ts + 2000 < this._skipBeforeUs) {
+                        frame.close();
+                        return;
+                    }
+                    const targetList = this._muxOutList;
+                    const outRes = this.muxRes;
+                    this._muxPendingBitmaps++;
+                    createImageBitmap(frame, {
+                        resizeWidth: outRes,
+                        resizeHeight: outRes,
+                        resizeQuality: 'low',
+                    }).then((bmp) => {
+                        if (this._disposed || epoch !== this._seekEpoch) {
+                            bmp.close();
+                            return;
+                        }
+                        this._tsMap.set(bmp, ts);
+                        targetList.push(bmp);
+                        this.decodedFrames++;
+                    }).catch(() => {}).finally(() => {
+                        try { frame.close(); } catch {}
+                        this._muxPendingBitmaps--;
+                    });
+                },
+                error: makeErrorHandler('dec0-mux'),
+            });
+            this.dec0.configure(this._cfg0);
+        } else {
+            this.dec0 = new VideoDecoder({
                 output: (frame) => {
                     if (this._disposed || epoch !== this._seekEpoch) {
                         frame.close();
                         return;
                     }
                     this._lastProgressPerfMs = performance.now();
+                    this._recoveryCount = 0;
                     if (frame.timestamp + 2000 < this._skipBeforeUs) {
                         frame.close();
                         return;
                     }
-                    this.queue1.push(frame);
-                    this._trimQueue(this.queue1, this.hardQueueCap);
+                    this.decodedFrames++;
+                    this.queue0.push(frame);
+                    this._trimQueue(this.queue0, this.hardQueueCap);
                 },
-                error: makeErrorHandler('dec1'),
+                error: makeErrorHandler('dec0'),
             });
-            this.dec1.configure(this._cfg1);
+            this.dec0.configure(this._cfg0);
+
+            if (this.isDual) {
+                this.dec1 = new VideoDecoder({
+                    output: (frame) => {
+                        if (this._disposed || epoch !== this._seekEpoch) {
+                            frame.close();
+                            return;
+                        }
+                        this._lastProgressPerfMs = performance.now();
+                        if (frame.timestamp + 2000 < this._skipBeforeUs) {
+                            frame.close();
+                            return;
+                        }
+                        this.queue1.push(frame);
+                        this._trimQueue(this.queue1, this.hardQueueCap);
+                    },
+                    error: makeErrorHandler('dec1'),
+                });
+                this.dec1.configure(this._cfg1);
+            }
         }
 
         if (this.hasAudio && typeof AudioDecoder !== 'undefined') {
@@ -398,10 +590,14 @@ export class OsvDecoderPipeline {
         }
         this._recovering = true;
         const startEpoch = this._seekEpoch;
-        // On repeated failures, step down acceleration tier (prefer-hardware -> no-preference -> prefer-software)
-        if (this._recoveryCount >= 2 && this._tierIdx + 1 < this._configTiers.length) {
+        // If dec1 keeps failing while dual mode is active, drop to 1xHW Mux 360 mode immediately!
+        if (!this.singleMux && this.isDual && detail.startsWith('dec1') &&
+            typeof createImageBitmap === 'function') {
+            this._enableSingleMuxMode();
+        } else if (this._recoveryCount >= 2 && this._tierIdx + 1 < this._configTiers.length) {
+            // On repeated failures, step down acceleration tier (prefer-hardware -> no-preference -> prefer-software)
             this._applyConfigTier(this._tierIdx + 1);
-            this.cb.onTierChanged?.(this.hwAccelLabel);
+            if (!this.singleMux) this.cb.onTierChanged?.(this.hwAccelLabel);
         }
         this.cb.onStatus?.(`Recovering video decoder (${this.hwAccelLabel})...`);
         try {
@@ -696,8 +892,28 @@ export class OsvDecoderPipeline {
         this.nextAudioIdx = this.hasAudio ? this.engine.findSampleAtUs(2, clampedUs) : 0;
         this._skipBeforeUs = Math.max(0, clampedUs - 40000);
         this._pendingSeekTarget = true;
+        this._muxBusy = false;
         this._createDecoders();
         this.playing = keepPlaying;
+
+        if (this.singleMux) {
+            const deadline = performance.now() + 15000;
+            while (!this._disposed && epoch === this._seekEpoch && performance.now() < deadline) {
+                if (!this.dec0 || this.dec0.state === 'closed') break;
+                await this._decodeNextSingleMuxGop(epoch);
+                if (this._disposed || epoch !== this._seekEpoch) return;
+                if (this.queue0.length > 0 && (!this.isDual || this.queue1.length > 0)) {
+                    this._advanceDecodedFrames(this.currentTimeUs);
+                    this._pendingSeekTarget = false;
+                    break;
+                }
+                if (this.nextSampleIdx >= this.clipInfo.totalVideoSamples) {
+                    this._pendingSeekTarget = false;
+                    break;
+                }
+            }
+            return;
+        }
 
         // Decode cleanly from syncIdx up to targetIdx with strict VRAM back-pressure
         const deadline = performance.now() + 15000;
@@ -723,6 +939,184 @@ export class OsvDecoderPipeline {
                 break;
             }
             await new Promise((r) => setTimeout(r, 10));
+        }
+    }
+
+    _findNextDualSync(startIdx) {
+        const total = this.clipInfo.totalVideoSamples;
+        let endIdx = startIdx + 1;
+        const maxEnd = Math.min(total, startIdx + 60);
+        while (endIdx < maxEnd) {
+            const s0 = this.engine.getSample(0, endIdx);
+            const s1 = this.isDual ? this.engine.getSample(1, endIdx) : s0;
+            if (s0?.isSync && s1?.isSync) break;
+            endIdx++;
+        }
+        return Math.min(endIdx, total);
+    }
+
+    /**
+     * Decode one full IDR-aligned GOP of Track 0 and Track 1 sequentially through a
+     * SINGLE hardware VideoDecoder, converting each frame to an ImageBitmap and
+     * immediately releasing the VA-API VideoFrame surface.
+     */
+    async _decodeNextSingleMuxGop(epoch) {
+        const total = this.clipInfo.totalVideoSamples;
+        if (this._disposed || epoch !== this._seekEpoch || this._muxBusy || this.nextSampleIdx >= total) return;
+        if (!this.dec0 || this.dec0.state !== 'configured') return;
+
+        this._muxBusy = true;
+        const myEpoch = epoch;
+        const signal = this._abort?.signal;
+        const produced0 = [];
+        const produced1 = [];
+        const closeList = (arr) => {
+            while (arr.length) { try { arr.pop().close(); } catch {} }
+        };
+
+        try {
+            const startIdx = this.nextSampleIdx;
+            const endIdx = this._findNextDualSync(startIdx);
+            const count = endIdx - startIdx;
+            if (count <= 0) return;
+
+            const plan = this.engine.planGopRange(startIdx, count);
+            if (!plan || plan.length <= 0) return;
+
+            const buf = await this.source.read(plan.offset, plan.length, signal);
+            if (this._disposed || myEpoch !== this._seekEpoch) return;
+
+            // Background-prefetch the next 2 GOPs into CPU LRU cache
+            if (typeof this.source.prefetch === 'function') {
+                let cursor = endIdx;
+                for (let look = 0; look < 2 && cursor < total; look++) {
+                    const nxtEnd = this._findNextDualSync(cursor);
+                    const np = this.engine.planGopRange(cursor, nxtEnd - cursor);
+                    if (np && np.length > 0 && np.length <= 48 * 1024 * 1024) {
+                        this.source.prefetch(np.offset, np.length);
+                    }
+                    cursor = nxtEnd;
+                }
+            }
+
+            const sliceFor = (sample) => {
+                if (!sample || sample.size === 0) return null;
+                if (sample.offset < plan.offset || (sample.offset + sample.size) > (plan.offset + buf.byteLength)) {
+                    return null;
+                }
+                const rel = sample.offset - plan.offset;
+                return buf.subarray(rel, rel + sample.size);
+            };
+
+            // Ingest 1 kHz DJMD IMU telemetry for all frames in this GOP
+            if (this.hasDjmd) {
+                for (let idx = startIdx; idx < endIdx && idx < this.clipInfo.totalDjmdSamples; idx++) {
+                    const ds = this.engine.getSample(3, idx);
+                    const db = sliceFor(ds);
+                    if (db) this.engine.ingestDjmd(idx, db);
+                }
+            }
+
+            const runTrack = async (trackSlot, outArr) => {
+                this._muxOutList = outArr;
+                let needKey = true;
+                for (let idx = startIdx; idx < endIdx; idx++) {
+                    if (this._disposed || myEpoch !== this._seekEpoch) return false;
+                    if (!this.dec0 || this.dec0.state !== 'configured') return false;
+
+                    // Keep at most 2 VA-API surfaces live while createImageBitmap runs async
+                    while ((this.dec0.decodeQueueSize + this._muxPendingBitmaps) >= 3) {
+                        await new Promise((r) => setTimeout(r, 4));
+                        if (this._disposed || myEpoch !== this._seekEpoch || !this.dec0 || this.dec0.state !== 'configured') {
+                            return false;
+                        }
+                    }
+
+                    const s = this.engine.getSample(trackSlot, idx);
+                    const b = sliceFor(s);
+                    if (!s || !b) continue;
+                    let isKey = s.isSync;
+                    const codecStr = trackSlot === 0 ? this.clipInfo.video0Codec : this.clipInfo.video1Codec;
+                    if (isKey && codecStr.startsWith('hvc')) {
+                        isKey = this.engine.isHevcIrap(trackSlot, b);
+                    }
+                    if (needKey && !isKey) continue;
+                    this.dec0.decode(new EncodedVideoChunk({
+                        type: isKey ? 'key' : 'delta',
+                        timestamp: Math.round(s.ptsUs),
+                        duration: Math.round(s.durUs),
+                        data: b,
+                    }));
+                    needKey = false;
+                }
+                if (this._disposed || myEpoch !== this._seekEpoch || !this.dec0 || this.dec0.state !== 'configured') {
+                    return false;
+                }
+                await this.dec0.flush();
+                const bmpDeadline = performance.now() + 5000;
+                while (this._muxPendingBitmaps > 0 && performance.now() < bmpDeadline) {
+                    await new Promise((r) => setTimeout(r, 4));
+                    if (this._disposed || myEpoch !== this._seekEpoch) return false;
+                }
+                this._muxOutList = null;
+                return true;
+            };
+
+            const ok0 = await runTrack(0, produced0);
+            if (!ok0 || this._disposed || myEpoch !== this._seekEpoch) {
+                closeList(produced0);
+                return;
+            }
+            if (this.isDual) {
+                const ok1 = await runTrack(1, produced1);
+                if (!ok1 || this._disposed || myEpoch !== this._seekEpoch) {
+                    closeList(produced0);
+                    closeList(produced1);
+                    return;
+                }
+            }
+
+            // Feed aligned AAC audio packets for this GOP
+            if (this.hasAudio && this.audioDec && this.audioDec.state === 'configured' && plan.audioCount > 0) {
+                const audioEnd = plan.audioStart + plan.audioCount;
+                for (let ai = Math.max(this.nextAudioIdx, plan.audioStart); ai < audioEnd; ai++) {
+                    const sa = this.engine.getSample(2, ai);
+                    const ba = sliceFor(sa);
+                    if (ba) {
+                        try {
+                            this.audioDec.decode(new EncodedAudioChunk({
+                                type: 'key',
+                                timestamp: Math.round(sa.ptsUs),
+                                duration: Math.round(sa.durUs),
+                                data: ba,
+                            }));
+                        } catch {}
+                    }
+                    this.nextAudioIdx = ai + 1;
+                }
+            }
+
+            // Commit decoded paired ImageBitmaps in strict timestamp order
+            produced0.sort((a, b) => this._frameTs(a) - this._frameTs(b));
+            produced1.sort((a, b) => this._frameTs(a) - this._frameTs(b));
+            for (const b0 of produced0) this.queue0.push(b0);
+            for (const b1 of produced1) this.queue1.push(b1);
+            produced0.length = 0;
+            produced1.length = 0;
+            this.nextSampleIdx = endIdx;
+            this._lastProgressPerfMs = performance.now();
+        } catch (err) {
+            closeList(produced0);
+            closeList(produced1);
+            if (err?.name !== 'AbortError' && !this._disposed && myEpoch === this._seekEpoch) {
+                this._lastDecoderError = `dec0-mux: ${err?.message || err}`;
+                if (!this._inInit) {
+                    this._triggerRecovery(this._lastDecoderError);
+                }
+            }
+        } finally {
+            this._muxOutList = null;
+            this._muxBusy = false;
         }
     }
 
@@ -951,6 +1345,20 @@ export class OsvDecoderPipeline {
     _pumpPacedDecode() {
         if (this._disposed || this.mode !== 'webcodecs' || this._recovering) return;
 
+        if (this.singleMux) {
+            if (!this.dec0 || this.dec0.state === 'closed') {
+                this._triggerRecovery('Single hardware VideoDecoder closed');
+                return;
+            }
+            const total = this.clipInfo.totalVideoSamples;
+            if (this.nextSampleIdx >= total) return;
+            // Keep 1 GOP (up to 30 frames) buffered ahead in ImageBitmap RAM
+            if (!this._muxBusy && this.queue0.length < 30) {
+                this._decodeNextSingleMuxGop(this._seekEpoch);
+            }
+            return;
+        }
+
         // Detect closed or wedged decoders & auto-heal
         const decClosed = !this.dec0 || this.dec0.state === 'closed' ||
             (this.isDual && (!this.dec1 || this.dec1.state === 'closed'));
@@ -1026,15 +1434,16 @@ export class OsvDecoderPipeline {
 
         while (this.queue0.length > 0) {
             const cand0 = this.queue0[0];
-            if (!this._pendingSeekTarget && this.activePtsUs >= 0 && cand0.timestamp > timeUs + toleranceUs) {
+            const ts0 = this._frameTs(cand0);
+            if (!this._pendingSeekTarget && this.activePtsUs >= 0 && ts0 > timeUs + toleranceUs) {
                 break;
             }
             if (this.isDual) {
                 if (this.queue1.length === 0) break;
-                while (this.queue1.length > 1 && this.queue1[0].timestamp + 10000 < cand0.timestamp) {
+                while (this.queue1.length > 1 && this._frameTs(this.queue1[0]) + 10000 < ts0) {
                     this.queue1.shift().close();
                 }
-                if (this.queue1[0].timestamp > cand0.timestamp + 10000) {
+                if (this._frameTs(this.queue1[0]) > ts0 + 10000) {
                     this.queue0.shift().close();
                     continue;
                 }
@@ -1044,14 +1453,14 @@ export class OsvDecoderPipeline {
                 if (this.activeFrame1) this.activeFrame1.close();
                 this.activeFrame0 = f0;
                 this.activeFrame1 = f1;
-                this.activePtsUs = f0.timestamp;
+                this.activePtsUs = ts0;
                 this._hasDeliveredFrame = true;
                 changed = true;
             } else {
                 const f0 = this.queue0.shift();
                 if (this.activeFrame0) this.activeFrame0.close();
                 this.activeFrame0 = f0;
-                this.activePtsUs = f0.timestamp;
+                this.activePtsUs = ts0;
                 this._hasDeliveredFrame = true;
                 changed = true;
             }

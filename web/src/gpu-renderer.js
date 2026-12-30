@@ -397,8 +397,10 @@ export class OsvGpuRenderer {
         if (typeof HTMLVideoElement !== 'undefined' && frame instanceof HTMLVideoElement) {
             return frame.readyState >= 2;
         }
-        // Closed VideoFrames report codedWidth === 0
-        return (frame.codedWidth || 0) > 0 && (frame.codedHeight || 0) > 0;
+        // Closed VideoFrames report codedWidth === 0; closed ImageBitmaps report width === 0
+        const w = frame.displayWidth || frame.codedWidth || frame.width || 0;
+        const h = frame.displayHeight || frame.codedHeight || frame.height || 0;
+        return w > 0 && h > 0;
     }
 
     /**
@@ -468,8 +470,8 @@ export class OsvGpuRenderer {
     _uploadGlTex(gl, unit, tex, frame, prevW, prevH) {
         gl.activeTexture(unit);
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        const fw = frame.displayWidth || frame.codedWidth || frame.videoWidth || 0;
-        const fh = frame.displayHeight || frame.codedHeight || frame.videoHeight || 0;
+        const fw = frame.displayWidth || frame.codedWidth || frame.videoWidth || frame.width || 0;
+        const fh = frame.displayHeight || frame.codedHeight || frame.videoHeight || frame.height || 0;
         if (fw > 0 && fh > 0 && fw === prevW && fh === prevH) {
             try {
                 gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);

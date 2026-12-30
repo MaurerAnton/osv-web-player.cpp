@@ -882,6 +882,10 @@ export class OsvPlayerElement extends HTMLElement {
                 if (this.renderer) {
                     this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${label}`;
                 }
+                // Single-decoder mux outputs ImageBitmaps, which require WebGL2 texSubImage2D
+                if (decoder.singleMux && this.renderer?.backend === 'webgpu') {
+                    this.renderer.forceWebGl2Fallback().catch(() => {});
+                }
             },
             onEnded: isPlaylistClip ? () => this._handleClipEnded() : null,
         });
@@ -1319,8 +1323,9 @@ export class OsvPlayerElement extends HTMLElement {
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
             const gpuTag = this.renderer?.backend === 'webgl2' ? 'GL2' : 'WGPU';
+            const muxTag = dbg.singleMux ? ' · 1×HW' : '';
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${gpuTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${gpuTag}${muxTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const totalReqs = this.timeline
