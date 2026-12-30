@@ -38,7 +38,19 @@ osv-player.osv-player-host {
     background: radial-gradient(circle at 50% 45%, #111827 0%, #05070b 100%);
 }
 
+.osv-poster {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+    z-index: 0;
+}
+
 .osv-canvas {
+    position: relative;
+    z-index: 1;
     display: block;
     width: 100%;
     height: 100%;

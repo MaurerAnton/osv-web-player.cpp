@@ -60,6 +60,71 @@ export class OsvGpuRenderer {
         this._hasValidGlFrame = false;
         this._glListenersBound = false;
         this._glUploadSync = null;
+        this._glSyncAge = 0;
+        this._retiringFrames = [];
+        this.lastVisibleLenses = { v0: true, v1: true };
+        // Auto-adaptive upload path: starts with direct 8K VideoFrame -> GL texImage2D;
+        // if Chromium's Linux VA-API P010->ANGLE path crashes the GPU process once,
+        // automatically switches to a GPU-safe 2048x2048 2D blit canvas (4x less VRAM,
+        // zero P010->ANGLE DMA-BUF interop bugs) + 30fps upload pacing!
+        this.uploadMode = 'direct'; // 'direct' | 'blit'
+        this._glLossCount = 0;
+        this._lastUploadMs = 0;
+        this._blitCanvas0 = null;
+        this._blitCtx0 = null;
+        this._blitCanvas1 = null;
+        this._blitCtx1 = null;
+    }
+
+    setUploadMode(mode) {
+        this.uploadMode = mode === 'blit' ? 'blit' : 'direct';
+    }
+
+    _ensureBlitCanvas(slot) {
+        const res = 2048;
+        if (slot === 0) {
+            if (!this._blitCanvas0) {
+                this._blitCanvas0 = typeof OffscreenCanvas !== 'undefined'
+                    ? new OffscreenCanvas(res, res)
+                    : Object.assign(document.createElement('canvas'), { width: res, height: res });
+                this._blitCtx0 = this._blitCanvas0.getContext('2d', { alpha: false });
+            }
+            return { canvas: this._blitCanvas0, ctx: this._blitCtx0 };
+        }
+        if (!this._blitCanvas1) {
+            this._blitCanvas1 = typeof OffscreenCanvas !== 'undefined'
+                ? new OffscreenCanvas(res, res)
+                : Object.assign(document.createElement('canvas'), { width: res, height: res });
+            this._blitCtx1 = this._blitCanvas1.getContext('2d', { alpha: false });
+        }
+        return { canvas: this._blitCanvas1, ctx: this._blitCtx1 };
+    }
+
+    /**
+     * Defer VideoFrame/ImageBitmap.close() until the WebGL2 upload fence signals,
+     * avoiding VA-API DMA-BUF lifetime races during asynchronous GPU texture copies.
+     */
+    scheduleFrameRelease(frames) {
+        if (!frames || frames.length === 0) return;
+        if (!this._glUploadSync) {
+            for (const f of frames) { try { f?.close(); } catch {} }
+            return;
+        }
+        for (const f of frames) {
+            if (f) this._retiringFrames.push(f);
+        }
+        // Safety cap so retiring frames never accumulate
+        while (this._retiringFrames.length > 4) {
+            const old = this._retiringFrames.shift();
+            try { old?.close(); } catch {}
+        }
+    }
+
+    _flushRetiringFrames() {
+        while (this._retiringFrames.length) {
+            const f = this._retiringFrames.pop();
+            try { f?.close(); } catch {}
+        }
     }
 
     /**
@@ -136,6 +201,7 @@ export class OsvGpuRenderer {
         this.gpuCtx = null;
         this.pipeline = null;
         this.sampler = null;
+        this._flushRetiringFrames();
         if (this.gl) {
             try {
                 if (this._glUploadSync) this.gl.deleteSync(this._glUploadSync);
@@ -147,6 +213,7 @@ export class OsvGpuRenderer {
             this.gl = null;
         }
         this._glUploadSync = null;
+        this._glSyncAge = 0;
         this.glTex0 = null;
         this.glTex1 = null;
         this._glTex0W = 0;
@@ -371,7 +438,7 @@ export class OsvGpuRenderer {
 
         this.backend = 'webgl2';
         this.hdrActive = false;
-        this.backendLabel = 'WebGL2 Float32';
+        this.backendLabel = this.uploadMode === 'blit' ? 'WebGL2 Safe 4K' : 'WebGL2 Float32';
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
@@ -385,6 +452,15 @@ export class OsvGpuRenderer {
                 e.preventDefault();
                 this._hasValidGlFrame = false;
                 this._glUploadSync = null;
+                this._glSyncAge = 0;
+                this._glLossCount++;
+                // Automatically engage GPU-safe 2048x2048 2D blit after any WebGL context loss
+                // so Linux VA-API P010->ANGLE interop cannot crash the GPU process a second time!
+                if (this._glLossCount >= 1) {
+                    this.uploadMode = 'blit';
+                    this.backendLabel = 'WebGL2 Safe 4K';
+                }
+                this._flushRetiringFrames();
                 this.cb.onContextLost?.();
             });
             this.canvas.addEventListener('webglcontextrestored', async () => {
@@ -488,14 +564,14 @@ export class OsvGpuRenderer {
     render(uniformFloats, frame0, frame1, opts = null) {
         if (this._recovering) return false;
         const ok0 = this._isValidFrame(frame0);
-        const ok1 = frame1 ? this._isValidFrame(frame1) : ok0;
+        const ok1 = frame1 ? this._isValidFrame(frame1) : false;
         if (this.backend === 'webgpu') {
-            if (!ok0 || !ok1) return false;
-            this._renderWebGpu(uniformFloats, frame0, frame1 || frame0);
+            if (!ok0 || (opts?.isDual && !ok1)) return false;
+            this._renderWebGpu(uniformFloats, frame0, ok1 ? frame1 : frame0);
             return false;
         }
         if (this.backend === 'webgl2') {
-            return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? (frame1 || frame0) : null, opts);
+            return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? frame1 : null, opts);
         }
         return false;
     }
@@ -548,10 +624,20 @@ export class OsvGpuRenderer {
      * Always use gl.texImage2D (NOT texSubImage2D) for VideoFrame / HTMLVideoElement:
      * Chromium's GPU-to-GPU zero-readback CopyVideoFrameToGLTexture fast path only
      * runs on texImage2D; texSubImage2D triggers a slow CPU readback on P010 10-bit!
+     * In 'blit' mode (auto-engaged on GPU context loss), pre-blit via 2048x2048 2D
+     * canvas to bypass Chromium Linux VA-API P010->ANGLE interop crashes entirely.
      */
-    _uploadGlTex(gl, unit, tex, frame) {
+    _uploadGlTex(gl, unit, tex, frame, slot) {
         gl.activeTexture(unit);
         gl.bindTexture(gl.TEXTURE_2D, tex);
+        if (this.uploadMode === 'blit') {
+            const { canvas, ctx } = this._ensureBlitCanvas(slot);
+            if (ctx) {
+                ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+                return;
+            }
+        }
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     }
 
@@ -561,46 +647,58 @@ export class OsvGpuRenderer {
         const isVideoEl = (f) => typeof HTMLVideoElement !== 'undefined' && f instanceof HTMLVideoElement;
         let uploadedFresh = false;
 
-        if (frame0) {
-            // Non-blocking 1-frame GPU fence pacing: prevents Mesa/Intel GEM BO pile-up
-            // when uploading 59 MiB 3840x3840 textures at 60fps without stalling the CPU.
-            let gpuReadyForUpload = true;
-            if (this._glUploadSync) {
-                const status = gl.getSyncParameter(this._glUploadSync, gl.SYNC_STATUS);
-                if (status === gl.SIGNALED) {
-                    gl.deleteSync(this._glUploadSync);
-                    this._glUploadSync = null;
-                } else if (this._hasValidGlFrame) {
-                    gpuReadyForUpload = false;
-                }
+        // Poll upload completion fence every tick so retired VA-API VideoFrames
+        // close promptly as soon as the GPU finishes reading them.
+        let gpuReadyForUpload = true;
+        if (this._glUploadSync) {
+            const status = gl.getSyncParameter(this._glUploadSync, gl.SYNC_STATUS);
+            this._glSyncAge++;
+            if (status === gl.SIGNALED || this._glSyncAge >= 4) {
+                gl.deleteSync(this._glUploadSync);
+                this._glUploadSync = null;
+                this._glSyncAge = 0;
+                this._flushRetiringFrames();
+            } else if (this._hasValidGlFrame) {
+                gpuReadyForUpload = false;
             }
+        }
 
-            if (gpuReadyForUpload) {
-                try {
-                    const hasDual = Boolean(frame1 && frame1 !== frame0);
-                    // Always upload both eyes on first frame or when paused/dragging; during
-                    // smooth playback skip uploading an off-screen 3840x3840 hemisphere.
-                    const canCull = hasDual && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
-                    const vis = canCull ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
+        // In auto-safe 'blit' mode, pace uploads to ~30fps while keeping 360 camera smooth at 60fps
+        const nowMs = performance.now();
+        if (gpuReadyForUpload && this.uploadMode === 'blit' && this._hasValidGlFrame &&
+            opts?.playing && (nowMs - this._lastUploadMs) < 30) {
+            gpuReadyForUpload = false;
+        }
 
-                    if (vis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
-                        this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0);
-                        this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
-                    }
-                    if (hasDual && vis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
-                        this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1);
-                        this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
-                    }
-                    if (!hasDual || (vis.v0 && vis.v1)) {
-                        this._bothLensesUploaded = true;
-                    }
-                    uploadedFresh = !isVideoEl(frame0);
-                    this._lastWasDual = hasDual;
-                    this._hasValidGlFrame = true;
-                } catch {
-                    // Keep previously uploaded GPU textures intact
-                    uploadedFresh = false;
+        const isDualClip = opts?.isDual !== undefined
+            ? Boolean(opts.isDual)
+            : (Boolean(frame1 && frame1 !== frame0) || this._lastWasDual);
+        const vis = isDualClip ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
+        this.lastVisibleLenses = vis;
+
+        if ((frame0 || frame1) && gpuReadyForUpload) {
+            try {
+                const canCull = isDualClip && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
+                const upVis = canCull ? vis : { v0: true, v1: true };
+
+                if (frame0 && upVis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
+                    this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0, 0);
+                    this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
                 }
+                if (isDualClip && frame1 && upVis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
+                    this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1, 1);
+                    this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
+                }
+                if (!isDualClip || (frame0 && frame1 && upVis.v0 && upVis.v1)) {
+                    this._bothLensesUploaded = true;
+                }
+                uploadedFresh = Boolean((frame0 && !isVideoEl(frame0)) || (frame1 && !isVideoEl(frame1)));
+                if (uploadedFresh) this._lastUploadMs = nowMs;
+                this._lastWasDual = isDualClip;
+                this._hasValidGlFrame = true;
+            } catch {
+                // Keep previously uploaded GPU textures intact
+                uploadedFresh = false;
             }
         }
 
@@ -621,6 +719,7 @@ export class OsvGpuRenderer {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         if (uploadedFresh && !this._glUploadSync && typeof gl.fenceSync === 'function') {
             this._glUploadSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            this._glSyncAge = 0;
             gl.flush();
         }
         return uploadedFresh;

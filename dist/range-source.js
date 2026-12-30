@@ -25,6 +25,7 @@ export class HttpRangeSource {
         this.totalRequests = 0;
         this.totalBytesFetched = 0;
         this._fullFallback = null;
+        this._prefetchAbort = new AbortController();
     }
 
     async open() {
@@ -163,6 +164,11 @@ export class HttpRangeSource {
         return this._inFlight.size;
     }
 
+    cancelPrefetches() {
+        try { this._prefetchAbort.abort(); } catch {}
+        this._prefetchAbort = new AbortController();
+    }
+
     /**
      * Kick off a non-blocking background HTTP 206 prefetch into the LRU cache.
      */
@@ -173,7 +179,7 @@ export class HttpRangeSource {
         if (this._lookupCache(clampedOff, clampedLen)) return;
         const key = `${clampedOff}:${clampedLen}`;
         if (this._inFlight.has(key)) return;
-        const p = this._fetchRangeInternal(clampedOff, clampedLen, undefined);
+        const p = this._fetchRangeInternal(clampedOff, clampedLen, this._prefetchAbort.signal);
         this._inFlight.set(key, p);
         p.catch(() => {}).finally(() => {
             if (this._inFlight.get(key) === p) {
@@ -345,6 +351,7 @@ export class FileByteSource {
     }
 
     prefetch() {}
+    cancelPrefetches() {}
     isRangeCached() { return true; }
     get inFlightCount() { return 0; }
     clearCache() {}

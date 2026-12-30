@@ -207,6 +207,7 @@ export class OsvPlayerElement extends HTMLElement {
         this.classList.add('osv-player-host');
         this.innerHTML = `
             <div class="osv-stage" tabindex="0" role="region" aria-label="360 OSV Video Player">
+                <canvas class="osv-poster" width="640" height="360" aria-hidden="true"></canvas>
                 <canvas class="osv-canvas"></canvas>
 
                 <div class="osv-drop-overlay" hidden>
@@ -400,6 +401,8 @@ export class OsvPlayerElement extends HTMLElement {
         `;
 
         this.$stage = this.querySelector('.osv-stage');
+        this.$poster = this.querySelector('.osv-poster');
+        this.$posterCtx = this.$poster ? this.$poster.getContext('2d') : null;
         this.$canvas = this.querySelector('.osv-canvas');
         this.$drop = this.querySelector('.osv-drop-overlay');
         this.$status = this.querySelector('.osv-status-banner');
@@ -759,6 +762,9 @@ export class OsvPlayerElement extends HTMLElement {
         const { shaderBase } = this._resolveAssetUrls();
         this.renderer = new OsvGpuRenderer(this.$canvas, shaderBase, {
             onContextLost: () => {
+                // Hide cleared WebGL canvas so the 2D poster canvas underneath keeps showing last frame!
+                if (this.$canvas) this.$canvas.style.opacity = '0';
+                this.decoder?.onGpuContextLost?.();
                 this._setStatus('Recovering GPU context...');
             },
             onContextRestored: () => {
@@ -768,6 +774,7 @@ export class OsvPlayerElement extends HTMLElement {
                     this._dragging = false;
                     this._bindCanvasEvents(this.$canvas);
                 }
+                if (this.$canvas) this.$canvas.style.opacity = '1';
                 this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${this.decoder?.hwAccelLabel || ''}`;
                 this.decoder?.onGpuContextRestored?.();
             },
@@ -775,8 +782,11 @@ export class OsvPlayerElement extends HTMLElement {
         const preferHdr = (this.getAttribute('hdr') || 'auto') !== 'sdr';
         let gpuPref = this.getAttribute('gpu') || 'auto';
         if (typeof window !== 'undefined') {
-            const pGpu = new URLSearchParams(window.location.search).get('gpu');
+            const sp = new URLSearchParams(window.location.search);
+            const pGpu = sp.get('gpu');
             if (pGpu === 'webgl2' || pGpu === 'webgpu' || pGpu === 'auto') gpuPref = pGpu;
+            const pUp = sp.get('upload');
+            if (pUp === 'blit' || pUp === 'direct') this.renderer.setUploadMode(pUp);
         }
         const gpuSel = this.querySelector('[data-ctrl="gpu-backend"]');
         if (gpuSel) gpuSel.value = gpuPref;
@@ -1250,6 +1260,7 @@ export class OsvPlayerElement extends HTMLElement {
     _startRenderLoop() {
         this._lastRafMs = performance.now();
         let hudTick = 0;
+        let posterTick = 0;
 
         // Main-thread watchdog: if WebGPU hangs Chromium's Viz compositor so rAF stops
         // firing while the tab is visible, automatically fall back to WebGL2.
@@ -1283,12 +1294,34 @@ export class OsvPlayerElement extends HTMLElement {
                 this._maybePrewarmNextClip();
 
                 const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
+                const forceBoth = this._dragging || this._keys.size > 0;
                 const uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1, {
                     playing: this.decoder.playing,
-                    forceBoth: this._dragging || this._keys.size > 0,
+                    forceBoth,
+                    isDual: this.decoder.isDual,
                 });
                 if (uploaded && this.renderer.consumesVideoFrames) {
-                    this.decoder.releaseActiveFrames();
+                    const taken = this.decoder.takeActiveFrames();
+                    this.renderer.scheduleFrameRelease(taken);
+                }
+
+                // Drive off-screen eye standby on WebGL2 to cut Intel VA-API load in half
+                if (this.renderer.backend === 'webgl2' && this.decoder.playing && !forceBoth) {
+                    const vis = this.renderer.lastVisibleLenses;
+                    if (vis && vis.v0 && !vis.v1) this.decoder.setStandbyEye(1);
+                    else if (vis && !vis.v0 && vis.v1) this.decoder.setStandbyEye(0);
+                    else this.decoder.setStandbyEye(-1);
+                } else {
+                    this.decoder.setStandbyEye(-1);
+                }
+
+                // Periodically snapshot a tiny 640x360 backup frame onto the 2D poster canvas
+                // in the same rAF turn so a GPU context loss NEVER flashes black!
+                if (this.$posterCtx && this.$canvas && this.$canvas.width > 0 && (++posterTick >= 75 || (uploaded && posterTick === 1))) {
+                    posterTick = 0;
+                    try {
+                        this.$posterCtx.drawImage(this.$canvas, 0, 0, this.$poster.width, this.$poster.height);
+                    } catch {}
                 }
 
                 this._fpsAcc += dtSec;
@@ -1337,11 +1370,13 @@ export class OsvPlayerElement extends HTMLElement {
             const stateTag = dbg.recovering
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
-            const gpuTag = this.renderer?.backend === 'webgl2' ? 'GL2' : 'WGPU';
-            const muxTag = dbg.singleMux ? ' · 1×HW' : '';
+            const gpuTag = this.renderer?.backend === 'webgl2'
+                ? (this.renderer.uploadMode === 'blit' ? 'GL2-4K' : 'GL2')
+                : 'WGPU';
+            const modeTag = dbg.singleMux ? ' · 1×HW' : (dbg.standbyEye >= 0 ? ' · 1-eye' : '');
             const netTag = dbg.fetching ? '↓' : '';
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${gpuTag}${muxTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${gpuTag}${modeTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const totalReqs = this.timeline

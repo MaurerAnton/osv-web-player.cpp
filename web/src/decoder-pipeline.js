@@ -114,6 +114,8 @@ export class OsvDecoderPipeline {
         this._configTiers = [];
         this._tierIdx = 0;
         this._lastDecoderError = '';
+        this._gpuContextLost = false;
+        this._standbyEye = -1; // -1 = both eyes 60fps; 0 or 1 = off-screen eye keyframe-only (2fps)
         this.isBuffering = false;
 
         // Single-decoder time-multiplexed 360 fallback (engages automatically when
@@ -154,12 +156,35 @@ export class OsvDecoderPipeline {
     }
 
     /**
-     * Release currently active VideoFrames immediately after WebGL2 has copied
-     * them into persistent GL textures, returning VA-API surfaces to the iGPU pool.
+     * Release currently active VideoFrames immediately.
      */
     releaseActiveFrames() {
         if (this.activeFrame0) { try { this.activeFrame0.close(); } catch {} this.activeFrame0 = null; }
         if (this.activeFrame1) { try { this.activeFrame1.close(); } catch {} this.activeFrame1 = null; }
+    }
+
+    /**
+     * Detach active VideoFrames without closing yet so the GPU renderer can close
+     * them right after its upload fence signals (zero VA-API lifetime race).
+     */
+    takeActiveFrames() {
+        const out = [];
+        if (this.activeFrame0) { out.push(this.activeFrame0); this.activeFrame0 = null; }
+        if (this.activeFrame1) { out.push(this.activeFrame1); this.activeFrame1 = null; }
+        return out;
+    }
+
+    /**
+     * Put a completely off-screen fisheye hemisphere into keyframe-only standby (2fps
+     * instead of 60fps), cutting Intel VA-API decode load nearly in half during playback.
+     * @param {-1 | 0 | 1} eye
+     */
+    setStandbyEye(eye) {
+        if (!this.isDual || this.singleMux || this.mode !== 'webcodecs') {
+            this._standbyEye = -1;
+            return;
+        }
+        this._standbyEye = (eye === 0 || eye === 1) ? eye : -1;
     }
 
     _frameTs(f) {
@@ -227,8 +252,9 @@ export class OsvDecoderPipeline {
             d1: (!this.singleMux && this.isDual) ? (this.dec1?.decodeQueueSize ?? -1) : 0,
             fetching: this._fetchingChunk || this._muxBusy || (this.source.inFlightCount || 0) > 0,
             buffering: this.isBuffering,
-            recovering: this._recovering,
+            recovering: this._recovering || this._gpuContextLost,
             singleMux: this.singleMux,
+            standbyEye: this._standbyEye,
             bufAheadSec: this.getBufferedAheadSec(),
             lastErr: this._lastDecoderError,
             nextIdx: this.nextSampleIdx,
@@ -246,7 +272,9 @@ export class OsvDecoderPipeline {
         this._seekEpoch++;
         const epoch = this._seekEpoch;
         if (this._abort) this._abort.abort();
+        this.source.cancelPrefetches?.();
         this._abort = new AbortController();
+        this._standbyEye = -1;
         this._clearQueues();
         this._activeChunk = null;
         this._fetchingChunk = false;
@@ -638,7 +666,7 @@ export class OsvDecoderPipeline {
      * the last rendered VideoFrame visible on screen (never going black).
      */
     async _triggerRecovery(reason) {
-        if (this._disposed || this._recovering || this._inInit || this.mode !== 'webcodecs') return;
+        if (this._disposed || this._recovering || this._inInit || this._gpuContextLost || this.mode !== 'webcodecs') return;
         this._recoveryCount++;
         const detail = this._lastDecoderError || reason;
         if (this._recoveryCount > 5) {
@@ -679,26 +707,45 @@ export class OsvDecoderPipeline {
     }
 
     /**
+     * Called immediately when WebGL/WebGPU loses context (e.g. GPU process respawn)
+     * so we pause decoder recovery races and wait cleanly for onGpuContextRestored().
+     */
+    onGpuContextLost() {
+        if (this._disposed || this.mode !== 'webcodecs') return;
+        this._gpuContextLost = true;
+        this._seekEpoch++;
+        if (this._abort) this._abort.abort();
+        this.source.cancelPrefetches?.();
+        this._clearQueues();
+        this.releaseActiveFrames();
+        this._closeDecoders();
+    }
+
+    /**
      * Called by the renderer if WebGPU device.lost / WebGL contextlost restored GPU context
      * (e.g., after Chromium automatically respawned its GPU process).
      */
     async onGpuContextRestored() {
         if (this._disposed || this.mode !== 'webcodecs') return;
+        this._gpuContextLost = false;
+        this._recovering = false;
         // Close stale VideoFrames tied to the old GPU process and reset cleanly to Tier 0 HW!
         this.releaseActiveFrames();
         this._closeDecoders();
+        this.source.cancelPrefetches?.();
         this._hasDeliveredFrame = false;
         this.activePtsUs = -1;
         this._recoveryCount = 0;
         this._lastDecoderError = '';
         this.singleMux = false;
+        this._standbyEye = -1;
         if (this._configTiers.length > 0) {
             this._applyConfigTier(0);
             this.cb.onTierChanged?.(this.hwAccelLabel);
         }
         // Brief pause so newly spawned GPU/VA-API process finishes initializing
-        await new Promise((r) => setTimeout(r, 350));
-        if (this._disposed) return;
+        await new Promise((r) => setTimeout(r, 300));
+        if (this._disposed || this._gpuContextLost) return;
         await this.seek(this.currentTimeUs, this.playing);
         this.cb.onStatus?.(null);
     }
@@ -886,7 +933,11 @@ export class OsvDecoderPipeline {
         }
         this._lastClockTickMs = nowMs;
 
-        const hasNextFrame = this.queue0.length > 0 && (!this.isDual || this.queue1.length > 0);
+        const need0 = this._standbyEye !== 0 && !this._needsKey0;
+        const need1 = this.isDual && this._standbyEye !== 1 && !this._needsKey1;
+        const hasNextFrame = (!need0 && !need1)
+            ? (this.queue0.length > 0 || (this.isDual && this.queue1.length > 0))
+            : ((!need0 || this.queue0.length > 0) && (!need1 || this.queue1.length > 0));
         if (!hasNextFrame && this.nextSampleIdx < this.clipInfo.totalVideoSamples) {
             // Hold media clock cleanly while waiting for network/decoder frames
             this._clockMediaOriginUs = this.currentTimeUs;
@@ -948,7 +999,9 @@ export class OsvDecoderPipeline {
         this._seekEpoch++;
         const epoch = this._seekEpoch;
         if (this._abort) this._abort.abort();
+        this.source.cancelPrefetches?.();
         this._abort = new AbortController();
+        this._standbyEye = -1;
         this._stopScheduledAudio();
         this._clearQueues();
         this._activeChunk = null;
@@ -1294,13 +1347,15 @@ export class OsvDecoderPipeline {
             if (!isSeeking && (
                 this.queue0.length >= this.hardQueueCap ||
                 (this.isDual && this.queue1.length >= this.hardQueueCap) ||
-                (this.queue0.length >= queueCap && (!this.isDual || this.queue1.length >= queueCap))
+                ((this._standbyEye === 0 || this.queue0.length >= queueCap) &&
+                 (!this.isDual || this._standbyEye === 1 || this.queue1.length >= queueCap))
             )) {
                 break;
             }
 
-            // Rewind to sync sample if decoder requires a key frame
-            if (this._needsKey0 || (this.isDual && this._needsKey1)) {
+            // Only rewind to sync sample if BOTH eyes (or single track) require a key frame;
+            // an eye waking up from off-screen standby cleanly catches the next IDR without rewind!
+            if (isSeeking && (this._needsKey0 || (this.isDual && this._needsKey1))) {
                 let sIdx = this.engine.findSyncBefore(0, this.nextSampleIdx);
                 if (this.isDual) sIdx = Math.min(sIdx, this.engine.findSyncBefore(1, this.nextSampleIdx));
                 if (sIdx < this.nextSampleIdx) {
@@ -1327,7 +1382,10 @@ export class OsvDecoderPipeline {
                 if (isKey && this.clipInfo.video0Codec.startsWith('hvc')) {
                     isKey = this.engine.isHevcIrap(0, b0);
                 }
-                if (!this._needsKey0 || isKey) {
+                if (!isSeeking && this._standbyEye === 0 && !isKey) {
+                    // Off-screen lens 0 in keyframe-only standby: skip delta frames!
+                    this._needsKey0 = true;
+                } else if (!this._needsKey0 || isKey) {
                     try {
                         this.dec0.decode(new EncodedVideoChunk({
                             type: isKey ? 'key' : 'delta',
@@ -1351,7 +1409,10 @@ export class OsvDecoderPipeline {
                     if (isKey && this.clipInfo.video1Codec.startsWith('hvc')) {
                         isKey = this.engine.isHevcIrap(1, b1);
                     }
-                    if (!this._needsKey1 || isKey) {
+                    if (!isSeeking && this._standbyEye === 1 && !isKey) {
+                        // Off-screen lens 1 in keyframe-only standby: skip delta frames!
+                        this._needsKey1 = true;
+                    } else if (!this._needsKey1 || isKey) {
                         try {
                             this.dec1.decode(new EncodedVideoChunk({
                                 type: isKey ? 'key' : 'delta',
@@ -1448,8 +1509,8 @@ export class OsvDecoderPipeline {
             this._pumpNetworkPrefetch();
         }
 
-        const needMoreFrames = this.queue0.length < this.maxQueueDepth ||
-            (this.isDual && this.queue1.length < this.maxQueueDepth);
+        const needMoreFrames = (this._standbyEye !== 0 && this.queue0.length < this.maxQueueDepth) ||
+            (this.isDual && this._standbyEye !== 1 && this.queue1.length < this.maxQueueDepth);
         if (!needMoreFrames) return;
 
         const epoch = this._seekEpoch;
@@ -1464,8 +1525,9 @@ export class OsvDecoderPipeline {
         }
 
         // Watchdog: if actively playing, chunk is loaded (not fetching over network),
-        // either eye is starved, yet ZERO frames emitted for > 4 s, recover hardware decoder cleanly!
-        const starved = this.queue0.length === 0 || (this.isDual && this.queue1.length === 0);
+        // an active eye is starved, yet ZERO frames emitted for > 4 s, recover cleanly!
+        const starved = (this._standbyEye !== 0 && !this._needsKey0 && this.queue0.length === 0) ||
+            (this.isDual && this._standbyEye !== 1 && !this._needsKey1 && this.queue1.length === 0);
         if (this.playing && !this._fetchingChunk && starved && this.nextSampleIdx < total) {
             if (performance.now() - this._lastProgressPerfMs > 4000) {
                 this._triggerRecovery('Hardware VideoDecoder stalled');
@@ -1511,6 +1573,33 @@ export class OsvDecoderPipeline {
     _advanceDecodedFrames(timeUs) {
         let changed = false;
         const toleranceUs = 8000;
+
+        // When one eye is in off-screen keyframe-only standby (or catching up to next IDR),
+        // advance each eye independently so the visible hemisphere stays silky 60fps.
+        const asyncEyes = this.isDual && (this._standbyEye >= 0 || this._needsKey0 || this._needsKey1);
+        if (asyncEyes) {
+            while (this.queue0.length > 0) {
+                const ts0 = this._frameTs(this.queue0[0]);
+                if (!this._pendingSeekTarget && this.activePtsUs >= 0 && ts0 > timeUs + toleranceUs) break;
+                const f0 = this.queue0.shift();
+                if (this.activeFrame0) this.activeFrame0.close();
+                this.activeFrame0 = f0;
+                if (this._standbyEye !== 0) this.activePtsUs = ts0;
+                this._hasDeliveredFrame = true;
+                changed = true;
+            }
+            while (this.queue1.length > 0) {
+                const ts1 = this._frameTs(this.queue1[0]);
+                if (!this._pendingSeekTarget && this.activePtsUs >= 0 && ts1 > timeUs + toleranceUs) break;
+                const f1 = this.queue1.shift();
+                if (this.activeFrame1) this.activeFrame1.close();
+                this.activeFrame1 = f1;
+                if (this._standbyEye !== 1) this.activePtsUs = ts1;
+                this._hasDeliveredFrame = true;
+                changed = true;
+            }
+            return changed;
+        }
 
         while (this.queue0.length > 0) {
             const cand0 = this.queue0[0];
