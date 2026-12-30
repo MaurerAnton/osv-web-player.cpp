@@ -187,6 +187,18 @@ export class OsvDecoderPipeline {
     }
 
     /**
+     * Detach active VideoFrames preserving lens slot identity (0 vs 1) for async
+     * off-main-thread createImageBitmap ownership transfer.
+     */
+    takeActiveFramesBySlot() {
+        const frame0 = this.activeFrame0;
+        const frame1 = this.isDual ? this.activeFrame1 : null;
+        this.activeFrame0 = null;
+        this.activeFrame1 = null;
+        return { frame0, frame1 };
+    }
+
+    /**
      * Put a completely off-screen fisheye hemisphere into 0fps standby (skipping even
      * keyframes while off-screen), eliminating dual VA-API 0.5s IDR spikes completely.
      * Waking back up cleanly latches onto the next IDR (<= 0.5s) with zero artifacts.

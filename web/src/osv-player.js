@@ -120,7 +120,7 @@ export class OsvPlayerElement extends HTMLElement {
             muted: true,
             volume: 0.85,
             loop: true,
-            ramBufferMb: 512,
+            ramBufferMb: 256,
         };
 
         this._rafId = 0;
@@ -357,9 +357,9 @@ export class OsvPlayerElement extends HTMLElement {
                             <label class="osv-field-inline">
                                 <span>Texture Upload</span>
                                 <select data-ctrl="upload-mode">
-                                    <option value="auto">Auto (Safe Blit on Linux)</option>
-                                    <option value="blit">Safe Blit (1536px GPU)</option>
-                                    <option value="blit1280">Fast Blit (1280px)</option>
+                                    <option value="auto">Auto (Async Bitmap on Linux)</option>
+                                    <option value="bitmap">Async 1536px (Zero-Stall)</option>
+                                    <option value="bitmap1280">Async 1280px (Battery)</option>
                                     <option value="direct">Direct 8K (3840px)</option>
                                 </select>
                             </label>
@@ -374,8 +374,8 @@ export class OsvPlayerElement extends HTMLElement {
                             <label class="osv-field-inline">
                                 <span>RAM Read-Ahead</span>
                                 <select data-ctrl="ram-buffer">
-                                    <option value="256">256 MiB (~8s)</option>
-                                    <option value="512" selected>512 MiB (~16s)</option>
+                                    <option value="256" selected>256 MiB (~8s)</option>
+                                    <option value="512">512 MiB (~16s)</option>
                                     <option value="1024">1 GiB (~32s)</option>
                                     <option value="2048">2 GiB (~64s)</option>
                                 </select>
@@ -442,8 +442,7 @@ export class OsvPlayerElement extends HTMLElement {
 
         this.$stage = this.querySelector('.osv-stage');
         this.$poster = this.querySelector('.osv-poster');
-        // Keep the 640x360 fallback poster in CPU RAM so it NEVER turns black if Chromium's GPU process respawns
-        this.$posterCtx = this.$poster ? this.$poster.getContext('2d', { willReadFrequently: true }) : null;
+        this.$posterCtx = null; // Avoid touching Canvas2D alongside WebGL2 (prevents Linux Skia glyph-atlas bugs)
         this.$canvas = this.querySelector('.osv-canvas');
         this.$drop = this.querySelector('.osv-drop-overlay');
         this.$status = this.querySelector('.osv-status-banner');
@@ -848,10 +847,10 @@ export class OsvPlayerElement extends HTMLElement {
             const pGpu = sp.get('gpu');
             if (pGpu === 'webgl2' || pGpu === 'webgpu' || pGpu === 'auto') gpuPref = pGpu;
             const pUp = sp.get('upload');
-            if (pUp === 'blit' || pUp === 'blit1280' || pUp === 'direct' || pUp === 'auto') {
+            if (pUp === 'bitmap' || pUp === 'bitmap1280' || pUp === 'blit' || pUp === 'blit1280' || pUp === 'direct' || pUp === 'auto') {
                 this.renderer.setUploadMode(pUp);
                 const upSel = this.querySelector('[data-ctrl="upload-mode"]');
-                if (upSel) upSel.value = pUp;
+                if (upSel) upSel.value = pUp === 'blit' ? 'bitmap' : (pUp === 'blit1280' ? 'bitmap1280' : pUp);
             }
             const pVfps = sp.get('vfps');
             if (pVfps === '30' || pVfps === '60' || pVfps === 'auto') {
@@ -1194,6 +1193,7 @@ export class OsvPlayerElement extends HTMLElement {
 
     async seekGlobalUs(globalUs) {
         if (!this.decoder) return;
+        this.renderer?.resetAsyncBitmaps?.();
         const wasPlaying = this.decoder.playing;
         if (!this.timeline) {
             await this.decoder.seek(globalUs, wasPlaying);
@@ -1383,16 +1383,42 @@ export class OsvPlayerElement extends HTMLElement {
 
                 const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
                 const forceBoth = this._dragging || this._keys.size > 0;
-                const uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1, {
-                    playing: this.decoder.playing,
-                    forceBoth,
-                    isDual: this.decoder.isDual,
-                });
-                if (uploaded) {
-                    this._videoFpsFrames++;
-                    if (this.renderer.consumesVideoFrames) {
-                        const taken = this.decoder.takeActiveFrames();
-                        this.renderer.scheduleFrameRelease(taken);
+                const useAsyncBitmap = this.renderer.backend === 'webgl2' &&
+                    this.renderer.uploadMode === 'bitmap' &&
+                    this.decoder.mode === 'webcodecs';
+
+                let uploaded = false;
+                if (useAsyncBitmap) {
+                    // Transfer sole ownership of ready frames into the renderer's off-main-thread
+                    // createImageBitmap pipeline when the converter is idle; renderer always closes them.
+                    let in0 = null;
+                    let in1 = null;
+                    if (canUpload && (pair.frame0 || pair.frame1)) {
+                        const taken = this.decoder.takeActiveFramesBySlot();
+                        in0 = taken.frame0;
+                        in1 = taken.frame1;
+                    }
+                    uploaded = this.renderer.render(uniforms, in0, in1, {
+                        playing: this.decoder.playing,
+                        forceBoth,
+                        isDual: this.decoder.isDual,
+                        takeOwnership: true,
+                    });
+                    if (uploaded) {
+                        this._videoFpsFrames++;
+                    }
+                } else {
+                    uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1, {
+                        playing: this.decoder.playing,
+                        forceBoth,
+                        isDual: this.decoder.isDual,
+                    });
+                    if (uploaded) {
+                        this._videoFpsFrames++;
+                        if (this.renderer.consumesVideoFrames) {
+                            const taken = this.decoder.takeActiveFrames();
+                            this.renderer.scheduleFrameRelease(taken);
+                        }
                     }
                 }
 
@@ -1485,7 +1511,7 @@ export class OsvPlayerElement extends HTMLElement {
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
             const gpuTag = this.renderer?.backend === 'webgl2'
-                ? (this.renderer.uploadMode === 'blit' ? 'GL2-Blit' : 'GL2')
+                ? (this.renderer.uploadMode === 'bitmap' ? `GL2-${this.renderer.blitRes}` : 'GL2')
                 : 'WGPU';
             const modeTag = dbg.singleMux ? ' · 1×HW' : (dbg.standbyEye >= 0 ? ' · 1-eye' : '');
             const netTag = dbg.fetching
@@ -1513,7 +1539,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div><span>Build Commit</span><b>${this.buildRev}</b></div>
                     <div><span>Renderer</span><b>${this.renderer?.backendLabel || '-'}</b></div>
                     <div><span>Video / Render</span><b>${this._measuredVideoFps.toFixed(0)} / ${this._measuredFps.toFixed(0)} fps (target ${gpuDbg.effectiveVideoFps})</b></div>
-                    <div><span>GPU Sync</span><b>${gpuDbg.avgSyncMs.toFixed(1)} ms (${gpuDbg.pendingSyncs} in-flight)</b></div>
+                    <div><span>${this.renderer?.uploadMode === 'bitmap' ? 'Async Bitmap' : 'GPU Sync'}</span><b>${gpuDbg.avgSyncMs.toFixed(1)} ms (${gpuDbg.pendingSyncs} in-flight)</b></div>
                     <div><span>Codec</span><b>${info.video0Codec || '-'}</b></div>
                     <div><span>Queues</span><b>out ${dbg.q0}/${dbg.q1} · hw ${dbg.d0}/${dbg.d1}</b></div>
                     ${dbg.lastErr ? `<div><span>Last Error</span><b>${dbg.lastErr}</b></div>` : ''}

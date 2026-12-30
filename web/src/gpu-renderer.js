@@ -66,61 +66,75 @@ export class OsvGpuRenderer {
         this._retiringBatches = [];
         this._pendingUploadSync = null;
         this.avgGpuSyncMs = 0;
+        this.avgBitmapMs = 0;
         this.lastVisibleLenses = { v0: true, v1: true };
-        // On Linux desktop Chromium (Intel Iris Xe / Mesa iris + VA-API iHD),
-        // direct WebGL2 texImage2D on 3840x3840 10-bit P010 VideoFrames repeatedly
-        // causes GPU-process hangs / context losses under power limits. Default
-        // Linux desktop to zero-reallocation Skia-accelerated 1536px Blit +
-        // texSubImage2D with immediate VideoFrame.close(); use Direct 8K elsewhere.
-        this.uploadMode = isLinuxDesktop() ? 'blit' : 'direct'; // 'direct' | 'blit'
+        // On Linux desktop Chromium (Intel Iris Xe / Mesa iris + VA-API iHD):
+        // - Direct WebGL2 texImage2D(3840x3840 P010 VideoFrame) crashes/hangs the GPU process.
+        // - Synchronous OffscreenCanvas 2D drawImage(VideoFrame) corrupts Skia's glyph atlas,
+        //   produces green Y=0 first frames, and blocks the main thread on CPU throttling.
+        // Default Linux desktop to fully asynchronous createImageBitmap(VideoFrame, resize)
+        // -> persistent gl.texSubImage2D + immediate bitmap/frame close: ZERO main-thread stall,
+        // ZERO Canvas2D/Skia interference, ZERO GEM BO reallocation, and 60fps 360 camera!
+        const linux = isLinuxDesktop();
+        this.uploadMode = linux && typeof createImageBitmap === 'function' ? 'bitmap' : 'direct'; // 'bitmap' | 'direct'
+        this._autoBlitRes = true;
         this.blitRes = 1536;
+        this._bmpEpoch = 0;
+        this._bmpBusy0 = false;
+        this._bmpBusy1 = false;
+        this._bmpReady0 = null;
+        this._bmpReady1 = null;
         this._glLossCount = 0;
         // Adaptive GPU video upload cadence: 60fps camera rendering always runs at full
         // display refresh, while video upload cadence starts at rock-solid 30fps on Linux
         // desktop (user can override to 60fps anytime via Video Rate or ?vfps=60).
         this.videoFpsMode = 'auto'; // 'auto' | '60' | '30'
-        this.effectiveVideoFps = isLinuxDesktop() ? 30 : 60;
+        this.effectiveVideoFps = linux ? 30 : 60;
         this._adaptiveLastChangeMs = 0;
         this._fastFramesStreakMs = 0;
         this._slowFramesStreakMs = 0;
         this._lastAdaptCheckMs = 0;
         this._lastUploadMs = 0;
         this.uploadedVideoFrames = 0;
-        this._blitCanvas0 = null;
-        this._blitCtx0 = null;
-        this._blitCanvas1 = null;
-        this._blitCtx1 = null;
     }
 
     setUploadMode(mode) {
+        const canBmp = typeof createImageBitmap === 'function';
         if (mode === 'auto') {
-            this.uploadMode = (this._glLossCount >= 1 || isLinuxDesktop()) ? 'blit' : 'direct';
+            this.uploadMode = ((this._glLossCount >= 1 || isLinuxDesktop()) && canBmp) ? 'bitmap' : 'direct';
+            this._autoBlitRes = true;
             this.blitRes = 1536;
-        } else if (mode === 'blit1280') {
-            this.uploadMode = 'blit';
+        } else if ((mode === 'blit1280' || mode === 'bitmap1280') && canBmp) {
+            this.uploadMode = 'bitmap';
+            this._autoBlitRes = false;
             this.blitRes = 1280;
-        } else if (mode === 'blit') {
-            this.uploadMode = 'blit';
+        } else if ((mode === 'blit' || mode === 'bitmap') && canBmp) {
+            this.uploadMode = 'bitmap';
+            this._autoBlitRes = false;
             this.blitRes = 1536;
         } else {
             this.uploadMode = 'direct';
+            this._autoBlitRes = false;
         }
+        this.resetAsyncBitmaps();
         // Reset persistent GL texture dimensions so next upload allocates the new size cleanly
         this._glTex0W = 0;
         this._glTex0H = 0;
         this._glTex1W = 0;
         this._glTex1H = 0;
-        if (this.uploadMode === 'blit' && this._blitCanvas0 && this._blitCanvas0.width !== this.blitRes) {
-            this._blitCanvas0 = null;
-            this._blitCtx0 = null;
-            this._blitCanvas1 = null;
-            this._blitCtx1 = null;
-        }
         if (this.backend === 'webgl2') {
-            this.backendLabel = this.uploadMode === 'blit'
-                ? `WebGL2 Safe Blit (${this.blitRes}px)`
+            this.backendLabel = this.uploadMode === 'bitmap'
+                ? `WebGL2 Async ${this.blitRes}px`
                 : 'WebGL2 Float32';
         }
+    }
+
+    resetAsyncBitmaps() {
+        this._bmpEpoch++;
+        this._bmpBusy0 = false;
+        this._bmpBusy1 = false;
+        if (this._bmpReady0) { try { this._bmpReady0.close(); } catch {} this._bmpReady0 = null; }
+        if (this._bmpReady1) { try { this._bmpReady1.close(); } catch {} this._bmpReady1 = null; }
     }
 
     setVideoFpsMode(mode) {
@@ -129,7 +143,7 @@ export class OsvGpuRenderer {
             this.effectiveVideoFps = Number(mode);
         } else {
             this.videoFpsMode = 'auto';
-            this.effectiveVideoFps = (this._glLossCount > 0 || this.uploadMode === 'blit' || isLinuxDesktop()) ? 30 : 60;
+            this.effectiveVideoFps = (this._glLossCount > 0 || this.uploadMode === 'bitmap' || isLinuxDesktop()) ? 30 : 60;
         }
         this._fastFramesStreakMs = 0;
         this._slowFramesStreakMs = 0;
@@ -138,8 +152,10 @@ export class OsvGpuRenderer {
 
     getDebugGpuState() {
         return {
-            avgSyncMs: this.avgGpuSyncMs,
-            pendingSyncs: this._retiringBatches.length,
+            avgSyncMs: this.uploadMode === 'bitmap' ? this.avgBitmapMs : this.avgGpuSyncMs,
+            pendingSyncs: this.uploadMode === 'bitmap'
+                ? ((this._bmpBusy0 ? 1 : 0) + (this._bmpBusy1 ? 1 : 0))
+                : this._retiringBatches.length,
             effectiveVideoFps: this.effectiveVideoFps,
             videoFpsMode: this.videoFpsMode,
         };
@@ -187,7 +203,7 @@ export class OsvGpuRenderer {
             this._pollRetiringBatches(nowMs);
         }
         if (this.backend !== 'webgl2' || this.videoFpsMode !== 'auto' || !playing) return;
-        if (this._glLossCount > 0 || this.uploadMode === 'blit') {
+        if (this._glLossCount > 0 || this.uploadMode === 'bitmap') {
             this.effectiveVideoFps = 30;
             return;
         }
@@ -223,20 +239,31 @@ export class OsvGpuRenderer {
     }
 
     /**
-     * Returns true when the GPU upload ring has free capacity and pacing cadence
-     * allows uploading the next decoded VideoFrame without stalling or dropping frames.
+     * Returns true when the GPU upload pipeline has free capacity and pacing cadence
+     * allows accepting the next decoded VideoFrame without stalling or dropping frames.
      */
     canUploadNow(playing) {
         if (this.backend !== 'webgl2') return true;
         if (!this.gl || this.gl.isContextLost()) return false;
         const nowMs = performance.now();
+        if (this.uploadMode === 'bitmap') {
+            // Never queue a second async createImageBitmap while one is already converting!
+            if (this._bmpBusy0 || this._bmpBusy1) return false;
+            if (!this._hasValidGlFrame) return true;
+            if (playing) {
+                const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
+                if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
+                    return false;
+                }
+            }
+            return true;
+        }
         this._pollRetiringBatches(nowMs);
         if (!this._hasValidGlFrame) return true;
-        // Double-buffered sync ring for Direct mode; Blit mode closes VideoFrames immediately
-        if (this.uploadMode === 'direct' && this._retiringBatches.length >= 2) return false;
+        // Double-buffered sync ring for Direct 8K mode
+        if (this._retiringBatches.length >= 2) return false;
         if (playing) {
-            // 29ms threshold aligns cleanly to every 2nd 60Hz VSync (33.3ms = locked 30.0 fps);
-            // explicit Video Rate = 60 unlocks full 60fps even in Safe Blit mode!
+            // 29ms threshold aligns cleanly to every 2nd 60Hz VSync (33.3ms = locked 30.0 fps)
             const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
             if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
                 return false;
@@ -245,32 +272,67 @@ export class OsvGpuRenderer {
         return true;
     }
 
-    _ensureBlitCanvas(slot) {
+    /**
+     * Convert a hardware VideoFrame to a resized ImageBitmap OFF the main thread,
+     * closing the VideoFrame immediately upon completion so VA-API surfaces never stall.
+     * Takes sole ownership of `frame` (always closes it).
+     */
+    _submitAsyncBitmap(slot, frame) {
+        if (!frame) return;
+        const isImgBmp = typeof ImageBitmap !== 'undefined' && frame instanceof ImageBitmap;
+        if (isImgBmp) {
+            // Already an ImageBitmap (e.g. from 1xHW Mux): hand straight to ready slot!
+            if (slot === 0) {
+                if (this._bmpReady0) { try { this._bmpReady0.close(); } catch {} }
+                this._bmpReady0 = frame;
+            } else {
+                if (this._bmpReady1) { try { this._bmpReady1.close(); } catch {} }
+                this._bmpReady1 = frame;
+            }
+            return;
+        }
+        if ((slot === 0 && this._bmpBusy0) || (slot === 1 && this._bmpBusy1)) {
+            try { frame.close(); } catch {}
+            return;
+        }
+        if (slot === 0) this._bmpBusy0 = true;
+        else this._bmpBusy1 = true;
+
+        const myEpoch = this._bmpEpoch;
         const res = this.blitRes || 1536;
-        if (slot === 0) {
-            if (!this._blitCanvas0) {
-                this._blitCanvas0 = typeof OffscreenCanvas !== 'undefined'
-                    ? new OffscreenCanvas(res, res)
-                    : Object.assign(document.createElement('canvas'), { width: res, height: res });
-                this._blitCtx0 = this._blitCanvas0.getContext('2d', { alpha: false });
-                if (this._blitCtx0) {
-                    this._blitCtx0.imageSmoothingEnabled = true;
-                    this._blitCtx0.imageSmoothingQuality = 'low';
+        const t0 = performance.now();
+        createImageBitmap(frame, {
+            resizeWidth: res,
+            resizeHeight: res,
+            resizeQuality: 'low',
+        }).then((bmp) => {
+            if (this._disposed || myEpoch !== this._bmpEpoch) {
+                try { bmp.close(); } catch {}
+                return;
+            }
+            const dt = Math.max(0.5, performance.now() - t0);
+            this.avgBitmapMs = this.avgBitmapMs > 0 ? (this.avgBitmapMs * 0.8 + dt * 0.2) : dt;
+            // Automatically step down 1536px -> 1280px if the laptop throttles (e.g. 399 MHz battery)
+            if (this._autoBlitRes && this.blitRes > 1280 && this.avgBitmapMs > 34) {
+                this.blitRes = 1280;
+                this._glTex0W = 0;
+                this._glTex1W = 0;
+                if (this.backend === 'webgl2') {
+                    this.backendLabel = `WebGL2 Async ${this.blitRes}px`;
                 }
             }
-            return { canvas: this._blitCanvas0, ctx: this._blitCtx0 };
-        }
-        if (!this._blitCanvas1) {
-            this._blitCanvas1 = typeof OffscreenCanvas !== 'undefined'
-                ? new OffscreenCanvas(res, res)
-                : Object.assign(document.createElement('canvas'), { width: res, height: res });
-            this._blitCtx1 = this._blitCanvas1.getContext('2d', { alpha: false });
-            if (this._blitCtx1) {
-                this._blitCtx1.imageSmoothingEnabled = true;
-                this._blitCtx1.imageSmoothingQuality = 'low';
+            if (slot === 0) {
+                if (this._bmpReady0) { try { this._bmpReady0.close(); } catch {} }
+                this._bmpReady0 = bmp;
+            } else {
+                if (this._bmpReady1) { try { this._bmpReady1.close(); } catch {} }
+                this._bmpReady1 = bmp;
             }
-        }
-        return { canvas: this._blitCanvas1, ctx: this._blitCtx1 };
+        }).catch(() => {}).finally(() => {
+            try { frame.close(); } catch {}
+            if (slot === 0) this._bmpBusy0 = false;
+            else this._bmpBusy1 = false;
+        });
     }
 
     /**
@@ -391,6 +453,7 @@ export class OsvGpuRenderer {
         this.gpuCtx = null;
         this.pipeline = null;
         this.sampler = null;
+        this.resetAsyncBitmaps();
         this._flushRetiringFrames();
         if (this.gl) {
             try {
@@ -402,6 +465,7 @@ export class OsvGpuRenderer {
             this.gl = null;
         }
         this.avgGpuSyncMs = 0;
+        this.avgBitmapMs = 0;
         this.glTex0 = null;
         this.glTex1 = null;
         this._glTex0W = 0;
@@ -626,8 +690,8 @@ export class OsvGpuRenderer {
 
         this.backend = 'webgl2';
         this.hdrActive = false;
-        this.backendLabel = this.uploadMode === 'blit'
-            ? `WebGL2 Safe Blit (${this.blitRes}px)`
+        this.backendLabel = this.uploadMode === 'bitmap'
+            ? `WebGL2 Async ${this.blitRes}px`
             : 'WebGL2 Float32';
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
@@ -642,13 +706,13 @@ export class OsvGpuRenderer {
                 e.preventDefault();
                 this._hasValidGlFrame = false;
                 this._glLossCount++;
-                // Automatically lock to GPU-safe 30fps 1536px 2D blit after any WebGL context loss
-                // so Linux VA-API P010->ANGLE interop cannot crash the GPU process a second time!
-                if (this._glLossCount >= 1) {
-                    this.uploadMode = 'blit';
+                // Automatically switch to GPU-safe async ImageBitmap upload after any context loss
+                if (this._glLossCount >= 1 && typeof createImageBitmap === 'function') {
+                    this.uploadMode = 'bitmap';
                     this.effectiveVideoFps = 30;
-                    this.backendLabel = 'WebGL2 Safe Blit';
+                    this.backendLabel = `WebGL2 Async ${this.blitRes}px`;
                 }
+                this.resetAsyncBitmaps();
                 this._flushRetiringFrames();
                 this.cb.onContextLost?.();
             });
@@ -752,7 +816,13 @@ export class OsvGpuRenderer {
      * Returns true if fresh frame(s) were uploaded into persistent textures (WebGL2).
      */
     render(uniformFloats, frame0, frame1, opts = null) {
-        if (this._recovering) return false;
+        if (this._recovering) {
+            if (opts?.takeOwnership) {
+                try { frame0?.close?.(); } catch {}
+                try { frame1?.close?.(); } catch {}
+            }
+            return false;
+        }
         const ok0 = this._isValidFrame(frame0);
         const ok1 = frame1 ? this._isValidFrame(frame1) : false;
         if (this.backend === 'webgpu') {
@@ -762,6 +832,10 @@ export class OsvGpuRenderer {
         }
         if (this.backend === 'webgl2') {
             return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? frame1 : null, opts);
+        }
+        if (opts?.takeOwnership) {
+            try { frame0?.close?.(); } catch {}
+            try { frame1?.close?.(); } catch {}
         }
         return false;
     }
@@ -811,63 +885,142 @@ export class OsvGpuRenderer {
     }
 
     /**
-     * Always use gl.texImage2D (NOT texSubImage2D) for VideoFrame / HTMLVideoElement:
-     * Chromium's GPU-to-GPU zero-readback CopyVideoFrameToGLTexture fast path only
-     * runs on texImage2D; texSubImage2D triggers a slow CPU readback on P010 10-bit!
-     * In 'blit' mode (auto-engaged on GPU context loss), pre-blit via 2048x2048 2D
-     * canvas to bypass Chromium Linux VA-API P010->ANGLE interop crashes entirely.
+     * Upload a persistent-size ImageBitmap (via texSubImage2D, zero BO churn) or a
+     * direct VideoFrame/HTMLVideoElement (via texImage2D GPU-to-GPU fast path).
      */
-    _uploadGlTex(gl, unit, tex, frame, slot) {
+    _uploadGlBitmap(gl, unit, tex, bmp, slot) {
         gl.activeTexture(unit);
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        if (this.uploadMode === 'blit') {
-            const { canvas, ctx } = this._ensureBlitCanvas(slot);
-            if (ctx) {
-                ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-                const curW = slot === 0 ? this._glTex0W : this._glTex1W;
-                const curH = slot === 0 ? this._glTex0H : this._glTex1H;
-                if (curW !== canvas.width || curH !== canvas.height) {
-                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
-                    if (slot === 0) { this._glTex0W = canvas.width; this._glTex0H = canvas.height; }
-                    else { this._glTex1W = canvas.width; this._glTex1H = canvas.height; }
-                } else {
-                    // Persistent GPU texture update: zero GEM BO reallocation churn!
-                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
-                }
-                return;
-            }
+        const bw = bmp.width || 0;
+        const bh = bmp.height || 0;
+        if (bw <= 0 || bh <= 0) return false;
+        const curW = slot === 0 ? this._glTex0W : this._glTex1W;
+        const curH = slot === 0 ? this._glTex0H : this._glTex1H;
+        if (curW !== bw || curH !== bh) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+            if (slot === 0) { this._glTex0W = bw; this._glTex0H = bh; }
+            else { this._glTex1W = bw; this._glTex1H = bh; }
+        } else {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
         }
+        return true;
+    }
+
+    _uploadGlDirect(gl, unit, tex, frame) {
+        gl.activeTexture(unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
     }
 
     _renderWebGl2(uniformFloats, frame0, frame1, opts = null) {
         const gl = this.gl;
-        if (!gl || gl.isContextLost()) return false;
+        if (!gl || gl.isContextLost()) {
+            // If caller transferred ownership in bitmap mode, close frames cleanly
+            if (opts?.takeOwnership) {
+                try { frame0?.close?.(); } catch {}
+                try { frame1?.close?.(); } catch {}
+            }
+            return false;
+        }
         const isVideoEl = (f) => typeof HTMLVideoElement !== 'undefined' && f instanceof HTMLVideoElement;
         let uploadedFresh = false;
         const nowMs = performance.now();
-
-        // Guard against any orphaned sync handle if caller skipped scheduleFrameRelease
-        if (this._pendingUploadSync) {
-            this._retiringBatches.push({ sync: this._pendingUploadSync, frames: [], submittedMs: nowMs });
-            this._pendingUploadSync = null;
-        }
-        this._pollRetiringBatches(nowMs);
-
-        // Double-buffered upload readiness for Direct mode; Blit mode closes frames immediately
-        let gpuReadyForUpload = !this._hasValidGlFrame || this.uploadMode === 'blit' || this._retiringBatches.length < 2;
-        if (gpuReadyForUpload && this._hasValidGlFrame && opts?.playing) {
-            const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
-            if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
-                gpuReadyForUpload = false;
-            }
-        }
 
         const isDualClip = opts?.isDual !== undefined
             ? Boolean(opts.isDual)
             : (Boolean(frame1 && frame1 !== frame0) || this._lastWasDual);
         const vis = isDualClip ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
         this.lastVisibleLenses = vis;
+
+        // Path A: Async off-main-thread createImageBitmap -> persistent gl.texSubImage2D
+        if (this.uploadMode === 'bitmap' && !isVideoEl(frame0)) {
+            // 1) Drain any completed async ImageBitmaps into persistent WebGL2 textures (<0.5ms)
+            let gotReady0 = false;
+            let gotReady1 = false;
+            if (this._bmpReady0) {
+                const bmp0 = this._bmpReady0;
+                this._bmpReady0 = null;
+                try {
+                    if (this._uploadGlBitmap(gl, gl.TEXTURE0, this.glTex0, bmp0, 0)) {
+                        gotReady0 = true;
+                        uploadedFresh = true;
+                    }
+                } catch {}
+                try { bmp0.close(); } catch {}
+            }
+            if (this._bmpReady1) {
+                const bmp1 = this._bmpReady1;
+                this._bmpReady1 = null;
+                try {
+                    if (this._uploadGlBitmap(gl, gl.TEXTURE1, this.glTex1, bmp1, 1)) {
+                        gotReady1 = true;
+                        uploadedFresh = true;
+                    }
+                } catch {}
+                try { bmp1.close(); } catch {}
+            }
+            if (uploadedFresh) {
+                this._lastUploadMs = nowMs;
+                this.uploadedVideoFrames++;
+                this._lastWasDual = isDualClip;
+                this._hasValidGlFrame = true;
+                if (!isDualClip || (gotReady0 && gotReady1) || (this._glTex0W > 1 && this._glTex1W > 1)) {
+                    this._bothLensesUploaded = true;
+                }
+            }
+
+            // 2) Kick off off-main-thread conversion for incoming owned VideoFrames
+            if (frame0 || frame1) {
+                const canCull = isDualClip && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
+                const upVis = canCull ? vis : { v0: true, v1: true };
+                if (frame0) {
+                    if (upVis.v0 && !this._bmpBusy0) {
+                        this._submitAsyncBitmap(0, frame0);
+                    } else if (opts?.takeOwnership) {
+                        try { frame0.close(); } catch {}
+                    }
+                }
+                if (frame1) {
+                    if (isDualClip && upVis.v1 && !this._bmpBusy1) {
+                        this._submitAsyncBitmap(1, frame1);
+                    } else if (opts?.takeOwnership) {
+                        try { frame1.close(); } catch {}
+                    }
+                }
+            }
+
+            if (!this._hasValidGlFrame) return false;
+
+            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+            gl.useProgram(this.glProg);
+            gl.bindVertexArray(this.glVao);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.glTex0);
+            gl.uniform1i(this.uTex0Loc, 0);
+
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.glTex1);
+            gl.uniform1i(this.uTex1Loc, this._lastWasDual ? 1 : 0);
+
+            gl.uniform4fv(this.uParamsLoc, uniformFloats);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            return uploadedFresh;
+        }
+
+        // Path B: Direct 8K gl.texImage2D(VideoFrame / HTMLVideoElement) with double-buffered sync ring
+        if (this._pendingUploadSync) {
+            this._retiringBatches.push({ sync: this._pendingUploadSync, frames: [], submittedMs: nowMs });
+            this._pendingUploadSync = null;
+        }
+        this._pollRetiringBatches(nowMs);
+
+        let gpuReadyForUpload = !this._hasValidGlFrame || this._retiringBatches.length < 2;
+        if (gpuReadyForUpload && this._hasValidGlFrame && opts?.playing) {
+            const minGapMs = (this.effectiveVideoFps <= 30) ? 29 : 0;
+            if (minGapMs > 0 && (nowMs - this._lastUploadMs) < minGapMs) {
+                gpuReadyForUpload = false;
+            }
+        }
 
         if ((frame0 || frame1) && gpuReadyForUpload) {
             try {
@@ -877,12 +1030,12 @@ export class OsvGpuRenderer {
                 let didUpload1 = false;
 
                 if (frame0 && upVis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
-                    this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0, 0);
+                    this._uploadGlDirect(gl, gl.TEXTURE0, this.glTex0, frame0);
                     this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
                     didUpload0 = true;
                 }
                 if (isDualClip && frame1 && upVis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
-                    this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1, 1);
+                    this._uploadGlDirect(gl, gl.TEXTURE1, this.glTex1, frame1);
                     this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
                     didUpload1 = true;
                 }
@@ -920,9 +1073,7 @@ export class OsvGpuRenderer {
 
         gl.uniform4fv(this.uParamsLoc, uniformFloats);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-        // Only defer VideoFrame.close() via fenceSync in Direct 8K mode; in Safe Blit mode
-        // ctx.drawImage(VideoFrame) already consumed the frame so immediate close frees VA-API!
-        if (uploadedFresh && this.uploadMode === 'direct' && typeof gl.fenceSync === 'function') {
+        if (uploadedFresh && typeof gl.fenceSync === 'function') {
             this._pendingUploadSync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
             gl.flush();
         }
