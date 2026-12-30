@@ -56,6 +56,7 @@ export class OsvGpuRenderer {
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
+        this._bothLensesUploaded = false;
         this._hasValidGlFrame = false;
         this._glListenersBound = false;
     }
@@ -152,6 +153,7 @@ export class OsvGpuRenderer {
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
+        this._bothLensesUploaded = false;
         this._hasValidGlFrame = false;
         this.backend = 'none';
     }
@@ -267,13 +269,15 @@ export class OsvGpuRenderer {
     }
 
     async _initWebGl2() {
+        // preserveDrawingBuffer: false enables zero-copy swapchain flipping on ANGLE/EGL;
+        // persistent glTex0/glTex1 retain the last rendered frame across pauses, seeks & buffering.
         const opts = {
             alpha: false,
             antialias: false,
             depth: false,
             stencil: false,
             powerPreference: 'high-performance',
-            preserveDrawingBuffer: true, // Always retain last rendered frame cleanly
+            preserveDrawingBuffer: false,
         };
         let gl = this.canvas.getContext('webgl2', opts);
         // A canvas previously bound to 'webgpu' cannot return a 'webgl2' context;
@@ -287,8 +291,17 @@ export class OsvGpuRenderer {
         }
         if (!gl) return false;
 
+        // Keep WebGL2 VideoFrame texImage2D strictly on Chromium's GPU-to-GPU fast path
+        // (no software colorspace conversion or premultiplication).
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+
         try {
-            if ('drawingBufferColorSpace' in gl) {
+            const wideGamut = typeof window !== 'undefined' &&
+                window.matchMedia &&
+                window.matchMedia('(color-gamut: p3)').matches;
+            if (wideGamut && 'drawingBufferColorSpace' in gl) {
                 gl.drawingBufferColorSpace = 'display-p3';
                 this.colorSpace = 'display-p3';
             }
@@ -359,6 +372,7 @@ export class OsvGpuRenderer {
         this._lastUploaded0 = null;
         this._lastUploaded1 = null;
         this._lastWasDual = false;
+        this._bothLensesUploaded = false;
         this._hasValidGlFrame = false;
 
         if (!this._glListenersBound) {
@@ -382,7 +396,7 @@ export class OsvGpuRenderer {
     }
 
     resizeToDisplaySize() {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
         const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
         const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
         if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -390,6 +404,64 @@ export class OsvGpuRenderer {
             this.canvas.height = h;
         }
         return { width: w, height: h };
+    }
+
+    /**
+     * Determine which fisheye lens(es) are visible in the current viewport so
+     * WebGL2 can skip uploading an off-screen 3840x3840 hemisphere during playback.
+     */
+    _computeVisibleLenses(u) {
+        const projMode = u[4];   // u[1].x
+        const videoLayout = u[5]; // u[1].y
+        if (projMode > 0.5 || videoLayout > 1.5) return { v0: true, v1: true };
+
+        const vpW = u[0], vpH = u[1], focalPx = u[2], eyeD = u[3];
+        if (focalPx <= 1) return { v0: true, v1: true };
+        const thetaLimit = u[8] + 0.28; // thetaMax + ~16 deg safety margin for fast drags
+        const asymp = eyeD > 1e-5 ? Math.acos(-eyeD) : (Math.PI * 0.5);
+
+        let v0 = false;
+        let v1 = false;
+        const pts = [0.0, 0.5, 1.0];
+        for (let iy = 0; iy < 3; iy++) {
+            const py = pts[iy] * vpH;
+            const ny = (0.5 * vpH - py) / focalPx;
+            for (let ix = 0; ix < 3; ix++) {
+                const px = pts[ix] * vpW;
+                const nx = (px - 0.5 * vpW) / focalPx;
+                const r = Math.hypot(nx, ny);
+                let dx = 0, dy = 1, dz = 0;
+                if (r > 1e-6) {
+                    const k = r / (1.0 + eyeD);
+                    const arg = (k * eyeD) / Math.sqrt(1.0 + k * k);
+                    if (arg > 0.99999) { return { v0: true, v1: true }; }
+                    const th = Math.atan(k) + Math.asin(arg);
+                    if (th >= asymp - 1e-4) { return { v0: true, v1: true }; }
+                    const st = Math.sin(th);
+                    dx = st * (nx / r);
+                    dy = Math.cos(th);
+                    dz = st * (ny / r);
+                }
+                const bx = u[16] * dx + u[17] * dy + u[18] * dz;
+                const by = u[20] * dx + u[21] * dy + u[22] * dz;
+                const bz = u[24] * dx + u[25] * dy + u[26] * dz;
+
+                if (!v0) {
+                    const lx = u[28] * bx + u[29] * by + u[30] * bz;
+                    const ly = u[32] * bx + u[33] * by + u[34] * bz;
+                    const lz = u[36] * bx + u[37] * by + u[38] * bz;
+                    if (Math.atan2(Math.hypot(lx, ly), lz) < thetaLimit) v0 = true;
+                }
+                if (!v1) {
+                    const lx = u[40] * bx + u[41] * by + u[42] * bz;
+                    const ly = u[44] * bx + u[45] * by + u[46] * bz;
+                    const lz = u[48] * bx + u[49] * by + u[50] * bz;
+                    if (Math.atan2(Math.hypot(lx, ly), lz) < thetaLimit) v1 = true;
+                }
+                if (v0 && v1) return { v0: true, v1: true };
+            }
+        }
+        return { v0: v0 || !v1, v1: v1 || !v0 };
     }
 
     _isValidFrame(frame) {
@@ -408,7 +480,7 @@ export class OsvGpuRenderer {
      * Never clears the screen to black when a frame is temporarily unavailable.
      * Returns true if fresh frame(s) were uploaded into persistent textures (WebGL2).
      */
-    render(uniformFloats, frame0, frame1) {
+    render(uniformFloats, frame0, frame1, opts = null) {
         if (this._recovering) return false;
         const ok0 = this._isValidFrame(frame0);
         const ok1 = frame1 ? this._isValidFrame(frame1) : ok0;
@@ -418,7 +490,7 @@ export class OsvGpuRenderer {
             return false;
         }
         if (this.backend === 'webgl2') {
-            return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? (frame1 || frame0) : null);
+            return this._renderWebGl2(uniformFloats, ok0 ? frame0 : null, ok1 ? (frame1 || frame0) : null, opts);
         }
         return false;
     }
@@ -467,24 +539,18 @@ export class OsvGpuRenderer {
         }
     }
 
-    _uploadGlTex(gl, unit, tex, frame, prevW, prevH) {
+    /**
+     * Always use gl.texImage2D (NOT texSubImage2D) for VideoFrame / HTMLVideoElement:
+     * Chromium's GPU-to-GPU zero-readback CopyVideoFrameToGLTexture fast path only
+     * runs on texImage2D; texSubImage2D triggers a slow CPU readback on P010 10-bit!
+     */
+    _uploadGlTex(gl, unit, tex, frame) {
         gl.activeTexture(unit);
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        const fw = frame.displayWidth || frame.codedWidth || frame.videoWidth || frame.width || 0;
-        const fh = frame.displayHeight || frame.codedHeight || frame.videoHeight || frame.height || 0;
-        if (fw > 0 && fh > 0 && fw === prevW && fh === prevH) {
-            try {
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-                return { w: prevW, h: prevH };
-            } catch {
-                // Fall back to full reallocation if surface metadata changed
-            }
-        }
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-        return { w: fw, h: fh };
     }
 
-    _renderWebGl2(uniformFloats, frame0, frame1) {
+    _renderWebGl2(uniformFloats, frame0, frame1, opts = null) {
         const gl = this.gl;
         if (!gl || gl.isContextLost()) return false;
         const isVideoEl = (f) => typeof HTMLVideoElement !== 'undefined' && f instanceof HTMLVideoElement;
@@ -492,22 +558,24 @@ export class OsvGpuRenderer {
 
         if (frame0) {
             try {
-                if (isVideoEl(frame0) || frame0 !== this._lastUploaded0) {
-                    const d0 = this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0, this._glTex0W, this._glTex0H);
-                    this._glTex0W = d0.w;
-                    this._glTex0H = d0.h;
-                    this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
-                    uploadedFresh = !isVideoEl(frame0);
-                }
                 const hasDual = Boolean(frame1 && frame1 !== frame0);
-                if (hasDual) {
-                    if (isVideoEl(frame1) || frame1 !== this._lastUploaded1) {
-                        const d1 = this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1, this._glTex1W, this._glTex1H);
-                        this._glTex1W = d1.w;
-                        this._glTex1H = d1.h;
-                        this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
-                    }
+                // Always upload both eyes on first frame or when paused/dragging; during
+                // smooth playback skip uploading an off-screen 3840x3840 hemisphere.
+                const canCull = hasDual && this._bothLensesUploaded && Boolean(opts?.playing) && !opts?.forceBoth;
+                const vis = canCull ? this._computeVisibleLenses(uniformFloats) : { v0: true, v1: true };
+
+                if (vis.v0 && (isVideoEl(frame0) || frame0 !== this._lastUploaded0)) {
+                    this._uploadGlTex(gl, gl.TEXTURE0, this.glTex0, frame0);
+                    this._lastUploaded0 = isVideoEl(frame0) ? frame0 : null;
                 }
+                if (hasDual && vis.v1 && (isVideoEl(frame1) || frame1 !== this._lastUploaded1)) {
+                    this._uploadGlTex(gl, gl.TEXTURE1, this.glTex1, frame1);
+                    this._lastUploaded1 = isVideoEl(frame1) ? frame1 : null;
+                }
+                if (!hasDual || (vis.v0 && vis.v1)) {
+                    this._bothLensesUploaded = true;
+                }
+                uploadedFresh = !isVideoEl(frame0);
                 this._lastWasDual = hasDual;
                 this._hasValidGlFrame = true;
             } catch {

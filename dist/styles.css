@@ -187,6 +187,17 @@ osv-player.osv-player-host {
     align-items: center;
 }
 
+.osv-scrubber-buf {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    height: 5px;
+    border-radius: 3px;
+    background: rgba(56, 189, 248, 0.35);
+    pointer-events: none;
+    z-index: 0;
+}
+
 .osv-scrubber-ticks {
     position: absolute;
     inset: 0;

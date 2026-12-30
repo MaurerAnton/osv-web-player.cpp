@@ -348,6 +348,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div class="osv-scrubber-row">
                         <span class="osv-time" data-el="time-cur">00:00.0</span>
                         <div class="osv-scrubber-wrap">
+                            <div class="osv-scrubber-buf" data-el="scrubber-buf"></div>
                             <div class="osv-scrubber-ticks" data-el="scrubber-ticks"></div>
                             <input type="range" class="osv-scrubber" min="0" max="10000" step="1" value="0" data-ctrl="seek" aria-label="Seek continuous timeline">
                         </div>
@@ -412,6 +413,7 @@ export class OsvPlayerElement extends HTMLElement {
         this.$qualityBtn = this.querySelector('[data-action="toggle-quality"]');
         this.$tryLrfBtn = this.querySelector('[data-action="try-lrf"]');
         this.$seek = this.querySelector('[data-ctrl="seek"]');
+        this.$scrubberBuf = this.querySelector('[data-el="scrubber-buf"]');
         this.$scrubberTicks = this.querySelector('[data-el="scrubber-ticks"]');
         this.$timeCur = this.querySelector('[data-el="time-cur"]');
         this.$timeDur = this.querySelector('[data-el="time-dur"]');
@@ -1277,7 +1279,10 @@ export class OsvPlayerElement extends HTMLElement {
                 this._maybePrewarmNextClip();
 
                 const uniforms = this.engine.updateUniforms(dtSec, pair.timeUs, width, height);
-                const uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1);
+                const uploaded = this.renderer.render(uniforms, pair.frame0, pair.frame1, {
+                    playing: this.decoder.playing,
+                    forceBoth: this._dragging || this._keys.size > 0,
+                });
                 if (uploaded && this.renderer.consumesVideoFrames) {
                     this.decoder.releaseActiveFrames();
                 }
@@ -1319,13 +1324,20 @@ export class OsvPlayerElement extends HTMLElement {
         const cam = this.engine.getCameraInfo();
         if (cam) {
             const dbg = this.decoder.getDebugState();
+            if (this.$scrubberBuf && totalUs > 0) {
+                const startPct = Math.max(0, Math.min(100, (globalUs / totalUs) * 100));
+                const endPct = Math.max(startPct, Math.min(100, ((globalUs + dbg.bufAheadSec * 1e6) / totalUs) * 100));
+                this.$scrubberBuf.style.left = `${startPct.toFixed(3)}%`;
+                this.$scrubberBuf.style.width = `${(endPct - startPct).toFixed(3)}%`;
+            }
             const stateTag = dbg.recovering
                 ? ' · Recovering...'
                 : (dbg.buffering ? ' · Buffering...' : '');
             const gpuTag = this.renderer?.backend === 'webgl2' ? 'GL2' : 'WGPU';
             const muxTag = dbg.singleMux ? ' · 1×HW' : '';
+            const netTag = dbg.fetching ? '↓' : '';
             this.$telemetry.textContent =
-                `rev ${this.buildRev} · ${gpuTag}${muxTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
+                `rev ${this.buildRev} · ${gpuTag}${muxTag} · ${this._measuredFps.toFixed(0)} fps · Q ${dbg.q0}/${dbg.q1} · Buf +${dbg.bufAheadSec.toFixed(1)}s${netTag} · YAW ${cam.yawDeg.toFixed(0)}° · FOV ${cam.hfovDeg.toFixed(0)}°${stateTag}`;
             if (this._drawerOpen) {
                 const info = this.clipInfo;
                 const totalReqs = this.timeline

@@ -168,16 +168,68 @@ export class OsvDecoderPipeline {
         return mapped !== undefined ? mapped : (f.timestamp || 0);
     }
 
+    getBufferedAheadSec() {
+        const total = this.clipInfo.totalVideoSamples;
+        if (this.mode === 'mse' || !total || typeof this.source.isRangeCached !== 'function') {
+            return 0;
+        }
+        const fps = this.clipInfo.nominalFps || 30;
+        let cursor = this.nextSampleIdx;
+        if (this._activeChunk && this._activeChunk.endIdx > cursor) {
+            cursor = this._activeChunk.endIdx;
+        }
+        const maxLook = 10;
+        for (let i = 0; i < maxLook && cursor < total; i++) {
+            const batch = Math.min(this.networkBatchFrames, total - cursor);
+            const plan = this.engine.planGopRange(cursor, batch);
+            if (!plan || plan.length <= 0 || !this.source.isRangeCached(plan.offset, plan.length)) {
+                break;
+            }
+            cursor += batch;
+        }
+        const bufferedUs = (cursor / fps) * 1e6;
+        return Math.max(0, (bufferedUs - this.currentTimeUs) * 1e-6);
+    }
+
+    /**
+     * Continuously keep up to 6 chunks (~3.0s = ~75 MiB) ahead of playback buffered
+     * into the HTTP Range LRU cache with at most 2 concurrent network requests.
+     */
+    _pumpNetworkPrefetch() {
+        if (this._disposed || typeof this.source.prefetch !== 'function') return;
+        const total = this.clipInfo.totalVideoSamples;
+        if (this.nextSampleIdx >= total) return;
+        if ((this.source.inFlightCount || 0) >= 2) return;
+
+        let cursor = this.nextSampleIdx;
+        if (this._activeChunk && this._activeChunk.endIdx > cursor) {
+            cursor = this._activeChunk.endIdx;
+        }
+        const targetChunks = 6;
+        for (let look = 0; look < targetChunks && cursor < total; look++) {
+            if ((this.source.inFlightCount || 0) >= 2) break;
+            const nb = Math.min(this.networkBatchFrames, total - cursor);
+            const np = this.engine.planGopRange(cursor, nb);
+            if (np && np.length > 0 && np.length <= 48 * 1024 * 1024) {
+                if (typeof this.source.isRangeCached !== 'function' || !this.source.isRangeCached(np.offset, np.length)) {
+                    this.source.prefetch(np.offset, np.length);
+                }
+            }
+            cursor += nb;
+        }
+    }
+
     getDebugState() {
         return {
             q0: this.queue0.length,
             q1: this.isDual ? this.queue1.length : 0,
             d0: this.dec0?.decodeQueueSize ?? -1,
             d1: (!this.singleMux && this.isDual) ? (this.dec1?.decodeQueueSize ?? -1) : 0,
-            fetching: this._fetchingChunk || this._muxBusy,
+            fetching: this._fetchingChunk || this._muxBusy || (this.source.inFlightCount || 0) > 0,
             buffering: this.isBuffering,
             recovering: this._recovering,
             singleMux: this.singleMux,
+            bufAheadSec: this.getBufferedAheadSec(),
             lastErr: this._lastDecoderError,
             nextIdx: this.nextSampleIdx,
             total: this.clipInfo.totalVideoSamples,
@@ -1370,6 +1422,11 @@ export class OsvDecoderPipeline {
         const total = this.clipInfo.totalVideoSamples;
         if (this.nextSampleIdx >= total) return;
 
+        // Keep continuous background RAM read-ahead full even when decode queues are full
+        if (this.playing) {
+            this._pumpNetworkPrefetch();
+        }
+
         const needMoreFrames = this.queue0.length < this.maxQueueDepth ||
             (this.isDual && this.queue1.length < this.maxQueueDepth);
         if (!needMoreFrames) return;
@@ -1418,6 +1475,8 @@ export class OsvDecoderPipeline {
         // Keep strict VRAM-bounded pipeline smoothly fed on every rAF
         if (this.playing || this._pendingSeekTarget || !this._hasDeliveredFrame) {
             this._pumpPacedDecode();
+        } else if (!this._inInit) {
+            this._pumpNetworkPrefetch();
         }
 
         return {
