@@ -878,6 +878,11 @@ export class OsvPlayerElement extends HTMLElement {
         const decoder = new OsvDecoderPipeline(engine, source, clipInfo, {
             onError: (err) => this._showError(err),
             onStatus: (msg) => (msg ? this._setStatus(msg) : this._hideStatus()),
+            onTierChanged: (label) => {
+                if (this.renderer) {
+                    this.$gpuBadge.textContent = `${this.renderer.backendLabel} · ${label}`;
+                }
+            },
             onEnded: isPlaylistClip ? () => this._handleClipEnded() : null,
         });
         decoder.loop = isPlaylistClip ? false : this._userState.loop;
@@ -1332,6 +1337,7 @@ export class OsvPlayerElement extends HTMLElement {
                     <div><span>Renderer</span><b>${this.renderer?.backendLabel || '-'}</b></div>
                     <div><span>Codec</span><b>${info.video0Codec || '-'}</b></div>
                     <div><span>Queues</span><b>out ${dbg.q0}/${dbg.q1} · hw ${dbg.d0}/${dbg.d1}</b></div>
+                    ${dbg.lastErr ? `<div><span>Last Error</span><b>${dbg.lastErr}</b></div>` : ''}
                     <div><span>Audio</span><b>${info.audioCodec || 'None'} (${info.audioSampleRate || 0} Hz)</b></div>
                     <div><span>Calibration</span><b>${info.hasCalibration ? `Embedded Slot ${info.calibrationSlot}` : 'Nominal'}</b></div>
                     <div><span>IMU Quats</span><b>${cam.imuSamples}</b></div>

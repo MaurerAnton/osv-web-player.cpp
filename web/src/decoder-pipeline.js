@@ -64,9 +64,9 @@ export class OsvDecoderPipeline {
         // Keep <= 3 frames in-flight in each decoder and <= 3 queued frames per lens
         // (~8-10 surfaces total) while keeping GOP network buffers in cheap CPU RAM.
         const isHighRes = clipInfo.videoWidth >= 3000;
-        this.maxInFlight = isHighRes ? 2 : 6;
-        this.maxQueueDepth = isHighRes ? 2 : 8;
-        this.hardQueueCap = isHighRes ? 4 : 14;
+        this.maxInFlight = isHighRes ? 4 : 6;
+        this.maxQueueDepth = isHighRes ? 3 : 8;
+        this.hardQueueCap = isHighRes ? 5 : 14;
 
         const fps = clipInfo.nominalFps || 30;
         this.networkBatchFrames = isHighRes
@@ -104,12 +104,16 @@ export class OsvDecoderPipeline {
         this._needsKey1 = true;
         this._flushed = false;
 
-        // Self-healing watchdog state
+        // Self-healing watchdog & progressive fallback state
         this._lastProgressPerfMs = performance.now();
         this._recovering = false;
         this._recoveryCount = 0;
         this._bufferingSinceMs = 0;
         this._pendingSeekTarget = false;
+        this._inInit = false;
+        this._configTiers = [];
+        this._tierIdx = 0;
+        this._lastDecoderError = '';
         this.isBuffering = false;
 
         // Web Audio scheduler
@@ -156,6 +160,7 @@ export class OsvDecoderPipeline {
             fetching: this._fetchingChunk,
             buffering: this.isBuffering,
             recovering: this._recovering,
+            lastErr: this._lastDecoderError,
             nextIdx: this.nextSampleIdx,
             total: this.clipInfo.totalVideoSamples,
         };
@@ -167,8 +172,35 @@ export class OsvDecoderPipeline {
             const ok = await this._tryInitWebCodecs();
             if (ok) {
                 this.mode = 'webcodecs';
-                await this.seek(initialSeekUs, autoPlay);
-                return;
+                this._inInit = true;
+                try {
+                    for (let t = 0; t < this._configTiers.length; t++) {
+                        this._applyConfigTier(t);
+                        this._lastDecoderError = '';
+                        try {
+                            await this.seek(initialSeekUs, false);
+                        } catch (err) {
+                            this._lastDecoderError = this._lastDecoderError || (err?.message || String(err));
+                        }
+                        if (this._disposed) return;
+                        const decOk = this.dec0 && this.dec0.state === 'configured' &&
+                            (!this.isDual || (this.dec1 && this.dec1.state === 'configured'));
+                        if (decOk && this.isFirstFrameReady()) {
+                            if (autoPlay) this.play();
+                            return;
+                        }
+                        // Close failed tier and briefly cool down before trying next fallback tier
+                        this._closeDecoders();
+                        if (t + 1 < this._configTiers.length) {
+                            console.warn(
+                                `[osv-player] WebCodecs tier ${t} (${this.hwAccelLabel}) failed during init (${this._lastDecoderError || 'no output'}), trying fallback...`
+                            );
+                            await new Promise((r) => setTimeout(r, 250));
+                        }
+                    }
+                } finally {
+                    this._inInit = false;
+                }
             }
         }
 
@@ -183,8 +215,9 @@ export class OsvDecoderPipeline {
             }
         }
 
+        const detail = this._lastDecoderError ? ` [${this._lastDecoderError}]` : '';
         throw new Error(
-            `Browser cannot decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} (${this.clipInfo.videoWidth}x${this.clipInfo.videoHeight} ${this.clipInfo.bitDepth}-bit) via WebCodecs or MSE. ` +
+            `Browser could not decode ${this.clipInfo.video0Codec || 'HEVC Main 10'} (${this.clipInfo.videoWidth}x${this.clipInfo.videoHeight} ${this.clipInfo.bitDepth}-bit)${detail}. ` +
             'Use Chrome/Edge/Safari with hardware HEVC Main 10 support.'
         );
     }
@@ -193,62 +226,78 @@ export class OsvDecoderPipeline {
         const desc0 = this.engine.getCodecConfig(0);
         const desc1 = this.isDual ? this.engine.getCodecConfig(1) : null;
         const candidates = buildCodecCandidates(this.clipInfo.video0Codec);
+        this._desc0 = desc0 && desc0.byteLength > 0 ? desc0 : null;
+        this._desc1 = desc1 && desc1.byteLength > 0 ? desc1 : null;
 
-        let matchedCodec = null;
-        let chosenAccel = 'prefer-hardware';
-
-        for (const accel of ['prefer-hardware', 'no-preference']) {
+        const tiers = [];
+        const seen = new Set();
+        const probeAccel = async (accel) => {
             for (const cand of candidates) {
+                const key = `${accel}|${cand}`;
+                if (seen.has(key)) continue;
                 const cfg = {
                     codec: cand,
                     codedWidth: this.clipInfo.videoWidth,
                     codedHeight: this.clipInfo.videoHeight,
                     hardwareAcceleration: accel,
-                    optimizeForLatency: true,
+                    optimizeForLatency: false,
                 };
-                if (desc0 && desc0.byteLength > 0) cfg.description = desc0;
+                if (this._desc0) cfg.description = this._desc0;
                 try {
                     const sup = await VideoDecoder.isConfigSupported(cfg);
                     if (sup.supported) {
-                        matchedCodec = cand;
-                        chosenAccel = accel;
-                        break;
+                        seen.add(key);
+                        tiers.push({ codec: cand, accel, optimizeForLatency: false });
+                        break; // First matching codec per acceleration tier
                     }
                 } catch {
                     // Try next candidate
                 }
             }
-            if (matchedCodec) break;
+        };
+
+        await probeAccel('prefer-hardware');
+        await probeAccel('no-preference');
+        await probeAccel('prefer-software');
+
+        if (tiers.length === 0) return false;
+        this._configTiers = tiers;
+        this._applyConfigTier(0);
+        return true;
+    }
+
+    _applyConfigTier(index) {
+        const idx = Math.max(0, Math.min(index, this._configTiers.length - 1));
+        this._tierIdx = idx;
+        const tier = this._configTiers[idx];
+        const bits = this.clipInfo.bitDepth || 10;
+        if (tier.accel === 'prefer-hardware') {
+            this.hwAccelLabel = `WebCodecs HW (${bits}-bit)`;
+        } else if (tier.accel === 'prefer-software') {
+            this.hwAccelLabel = `WebCodecs SW (${bits}-bit)`;
+        } else {
+            this.hwAccelLabel = `WebCodecs Auto (${bits}-bit)`;
         }
 
-        if (!matchedCodec) return false;
-
-        this.hwAccelLabel = chosenAccel === 'prefer-hardware'
-            ? `WebCodecs HW (${this.clipInfo.bitDepth}-bit)`
-            : `WebCodecs (${this.clipInfo.bitDepth}-bit)`;
-
         this._cfg0 = {
-            codec: matchedCodec,
+            codec: tier.codec,
             codedWidth: this.clipInfo.videoWidth,
             codedHeight: this.clipInfo.videoHeight,
-            hardwareAcceleration: chosenAccel,
-            optimizeForLatency: true,
+            hardwareAcceleration: tier.accel,
+            optimizeForLatency: tier.optimizeForLatency,
         };
-        if (desc0 && desc0.byteLength > 0) this._cfg0.description = desc0;
+        if (this._desc0) this._cfg0.description = this._desc0;
 
         if (this.isDual) {
             this._cfg1 = {
-                codec: matchedCodec,
+                codec: tier.codec,
                 codedWidth: this.clipInfo.videoWidth,
                 codedHeight: this.clipInfo.videoHeight,
-                hardwareAcceleration: chosenAccel,
-                optimizeForLatency: true,
+                hardwareAcceleration: tier.accel,
+                optimizeForLatency: tier.optimizeForLatency,
             };
-            if (desc1 && desc1.byteLength > 0) this._cfg1.description = desc1;
+            if (this._desc1) this._cfg1.description = this._desc1;
         }
-
-        this._createDecoders();
-        return true;
     }
 
     _createDecoders() {
@@ -259,10 +308,13 @@ export class OsvDecoderPipeline {
         this._lastProgressPerfMs = performance.now();
 
         const epoch = this._seekEpoch;
-        const onDecoderError = (err) => {
+        const makeErrorHandler = (which) => (err) => {
             if (this._disposed || epoch !== this._seekEpoch) return;
-            // Attempt automatic recovery on transient GPU/VA-API resets instead of black-screening
-            this._triggerRecovery(`Decoder reset: ${err?.message || err}`);
+            const detail = `${which}: ${err?.name || 'Error'}: ${err?.message || err}`;
+            this._lastDecoderError = detail;
+            console.warn('[osv-player] VideoDecoder error:', detail);
+            if (this._inInit) return; // init() handles progressive tier fallback synchronously
+            this._triggerRecovery(detail);
         };
 
         this.dec0 = new VideoDecoder({
@@ -281,7 +333,7 @@ export class OsvDecoderPipeline {
                 this.queue0.push(frame);
                 this._trimQueue(this.queue0, this.hardQueueCap);
             },
-            error: onDecoderError,
+            error: makeErrorHandler('dec0'),
         });
         this.dec0.configure(this._cfg0);
 
@@ -300,7 +352,7 @@ export class OsvDecoderPipeline {
                     this.queue1.push(frame);
                     this._trimQueue(this.queue1, this.hardQueueCap);
                 },
-                error: onDecoderError,
+                error: makeErrorHandler('dec1'),
             });
             this.dec1.configure(this._cfg1);
         }
@@ -336,20 +388,28 @@ export class OsvDecoderPipeline {
      * the last rendered VideoFrame visible on screen (never going black).
      */
     async _triggerRecovery(reason) {
-        if (this._disposed || this._recovering || this.mode !== 'webcodecs') return;
+        if (this._disposed || this._recovering || this._inInit || this.mode !== 'webcodecs') return;
         this._recoveryCount++;
+        const detail = this._lastDecoderError || reason;
         if (this._recoveryCount > 5) {
-            this.cb.onError?.(new Error(`${reason} (recovery limit reached)`));
+            this.pause();
+            this.cb.onError?.(new Error(`${detail} (recovery limit reached)`));
             return;
         }
         this._recovering = true;
         const startEpoch = this._seekEpoch;
-        this.cb.onStatus?.('Recovering hardware video decoder...');
+        // On repeated failures, step down acceleration tier (prefer-hardware -> no-preference -> prefer-software)
+        if (this._recoveryCount >= 2 && this._tierIdx + 1 < this._configTiers.length) {
+            this._applyConfigTier(this._tierIdx + 1);
+            this.cb.onTierChanged?.(this.hwAccelLabel);
+        }
+        this.cb.onStatus?.(`Recovering video decoder (${this.hwAccelLabel})...`);
         try {
             const resumeUs = this.currentTimeUs;
             const wasPlaying = this.playing;
-            // Brief cooldown so the OS GPU/VA-API driver releases DMA-BUF surfaces
-            await new Promise((r) => setTimeout(r, 150 * this._recoveryCount));
+            this._closeDecoders();
+            // Cooldown so the OS GPU/VA-API driver releases DMA-BUF surfaces
+            await new Promise((r) => setTimeout(r, 250 * this._recoveryCount));
             if (this._disposed || startEpoch !== this._seekEpoch) return;
             await this.seek(resumeUs, wasPlaying);
             this.cb.onStatus?.(null);
@@ -758,7 +818,7 @@ export class OsvDecoderPipeline {
         const queueCap = isSeeking ? this.maxQueueDepth + 1 : this.maxQueueDepth;
 
         let fedThisTick = 0;
-        const maxPerTick = isSeeking ? 4 : Math.max(3, Math.ceil(this.playbackRate * 2));
+        const maxPerTick = isSeeking ? 6 : Math.max(4, Math.ceil(this.playbackRate * 2));
 
         while (this.nextSampleIdx < chunk.endIdx && fedThisTick < maxPerTick) {
             const q0Pending = this.dec0.decodeQueueSize;
